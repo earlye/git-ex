@@ -60,7 +60,16 @@ fn resolve_shell_name(shell: Option<String>, shell_env: Option<String>) -> Resul
 }
 
 fn resolve_shell(shell: Option<String>) -> Result<String, String> {
-    resolve_shell_name(shell, std::env::var("SHELL").ok())
+    if shell.is_some() {
+        return resolve_shell_name(shell, None);
+    }
+    match std::env::var("SHELL") {
+        Ok(shell_env) => resolve_shell_name(None, Some(shell_env)),
+        Err(std::env::VarError::NotPresent) => resolve_shell_name(None, None),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err("$SHELL is set but is not valid UTF-8".to_string())
+        }
+    }
 }
 
 fn worktree_cd_func(shell: Option<String>, name: &str) -> Result<String, String> {
