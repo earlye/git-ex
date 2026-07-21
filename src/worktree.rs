@@ -14,7 +14,10 @@ fn parse_porcelain(output: &str) -> Vec<WorktreeEntry> {
     for line in output.lines() {
         if let Some(p) = line.strip_prefix("worktree ") {
             if let Some(path) = path.take() {
-                entries.push(WorktreeEntry { path, branch: branch.take() });
+                entries.push(WorktreeEntry {
+                    path,
+                    branch: branch.take(),
+                });
             }
             path = Some(PathBuf::from(p));
         } else if let Some(r) = line.strip_prefix("branch ") {
@@ -26,9 +29,37 @@ fn parse_porcelain(output: &str) -> Vec<WorktreeEntry> {
         }
     }
     if let Some(path) = path.take() {
-        entries.push(WorktreeEntry { path, branch: branch.take() });
+        entries.push(WorktreeEntry {
+            path,
+            branch: branch.take(),
+        });
     }
     entries
+}
+
+/// Picks the worktree whose branch name matches `pattern`, returning its path.
+/// On multiple matches, the lexicographically first branch name wins.
+fn select_worktree(
+    entries: Vec<WorktreeEntry>,
+    pattern_str: &str,
+    pattern: &glob::Pattern,
+) -> Result<PathBuf, String> {
+    let mut matches: Vec<WorktreeEntry> = entries
+        .into_iter()
+        .filter(|entry| {
+            entry
+                .branch
+                .as_deref()
+                .is_some_and(|branch| pattern.matches(branch))
+        })
+        .collect();
+
+    if matches.is_empty() {
+        return Err(format!("no worktree branch matching {pattern_str:?}"));
+    }
+
+    matches.sort_by(|a, b| a.branch.cmp(&b.branch));
+    Ok(matches.remove(0).path)
 }
 
 /// Finds the worktree whose branch name matches `pattern` as a glob, returning its path.
@@ -48,23 +79,10 @@ pub fn find_worktree_path(pattern: &str) -> Result<PathBuf, String> {
     let glob_pattern = glob::Pattern::new(pattern)
         .map_err(|e| format!("invalid glob pattern {pattern:?}: {e}"))?;
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut matches: Vec<WorktreeEntry> = parse_porcelain(&stdout)
-        .into_iter()
-        .filter(|entry| {
-            entry
-                .branch
-                .as_deref()
-                .is_some_and(|branch| glob_pattern.matches(branch))
-        })
-        .collect();
+    let stdout = String::from_utf8(output.stdout)
+        .map_err(|e| format!("`git worktree list --porcelain` produced non-UTF-8 output: {e}"))?;
 
-    if matches.is_empty() {
-        return Err(format!("no worktree branch matching {pattern:?}"));
-    }
-
-    matches.sort_by(|a, b| a.branch.cmp(&b.branch));
-    Ok(matches.remove(0).path)
+    select_worktree(parse_porcelain(&stdout), pattern, &glob_pattern)
 }
 
 #[cfg(test)]
@@ -83,35 +101,38 @@ mod tests {
     }
 
     #[test]
-    fn exact_match_with_no_glob_metacharacters() {
+    fn select_worktree_matches_exact_branch_with_no_glob_metacharacters() {
         let entries = parse_porcelain(SAMPLE);
         let pattern = glob::Pattern::new("main").unwrap();
-        let hit = entries.iter().find(|e| e.branch.as_deref() == Some("main"));
-        assert!(hit.is_some());
-        assert!(pattern.matches("main"));
-        assert!(!pattern.matches("main2"));
+        let path = select_worktree(entries, "main", &pattern).unwrap();
+        assert_eq!(path, PathBuf::from("/repo"));
     }
 
     #[test]
-    fn glob_pattern_matches_multiple_and_picks_lexicographic_first() {
+    fn select_worktree_picks_lexicographically_first_path_on_ambiguous_match() {
+        let entries = parse_porcelain(SAMPLE);
         let pattern = glob::Pattern::new("foo*").unwrap();
-        let entries = parse_porcelain(SAMPLE);
-        let mut matched: Vec<&str> = entries
-            .iter()
-            .filter_map(|e| e.branch.as_deref())
-            .filter(|b| pattern.matches(b))
-            .collect();
-        matched.sort();
-        assert_eq!(matched, vec!["foo-bar", "foo-baz"]);
+        let path = select_worktree(entries, "foo*", &pattern).unwrap();
+        assert_eq!(path, PathBuf::from("/repo/.claude/worktrees/foo-bar"));
     }
 
     #[test]
-    fn detached_worktree_never_matches() {
-        let pattern = glob::Pattern::new("*").unwrap();
+    fn select_worktree_errors_on_no_match() {
         let entries = parse_porcelain(SAMPLE);
-        let detached = entries.iter().find(|e| e.branch.is_none()).unwrap();
-        assert!(detached.branch.as_deref().is_none());
-        // A None branch can never satisfy `is_some_and`, regardless of pattern.
-        assert!(!detached.branch.as_deref().is_some_and(|b| pattern.matches(b)));
+        let pattern = glob::Pattern::new("nonexistent*").unwrap();
+        assert!(select_worktree(entries, "nonexistent*", &pattern).is_err());
+    }
+
+    #[test]
+    fn select_worktree_never_matches_a_detached_worktree() {
+        let entries = parse_porcelain(SAMPLE);
+        let pattern = glob::Pattern::new("*").unwrap();
+        let path = select_worktree(entries, "*", &pattern).unwrap();
+        assert_ne!(path, PathBuf::from("/repo/detached"));
+    }
+
+    #[test]
+    fn invalid_glob_pattern_is_rejected() {
+        assert!(glob::Pattern::new("[").is_err());
     }
 }
