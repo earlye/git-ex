@@ -62,9 +62,7 @@ fn select_worktree(
     Ok(matches.remove(0).path)
 }
 
-/// Finds the worktree whose branch name matches `pattern` as a glob, returning its path.
-/// On multiple matches, the lexicographically first branch name wins.
-pub fn find_worktree_path(pattern: &str) -> Result<PathBuf, String> {
+fn list_worktree_entries() -> Result<Vec<WorktreeEntry>, String> {
     let output = Command::new("git")
         .args(["worktree", "list", "--porcelain"])
         .output()
@@ -76,13 +74,32 @@ pub fn find_worktree_path(pattern: &str) -> Result<PathBuf, String> {
         ));
     }
 
-    let glob_pattern = glob::Pattern::new(pattern)
-        .map_err(|e| format!("invalid glob pattern {pattern:?}: {e}"))?;
-
     let stdout = String::from_utf8(output.stdout)
         .map_err(|e| format!("`git worktree list --porcelain` produced non-UTF-8 output: {e}"))?;
 
-    select_worktree(parse_porcelain(&stdout), pattern, &glob_pattern)
+    Ok(parse_porcelain(&stdout))
+}
+
+/// Finds the worktree whose branch name matches `pattern` as a glob, returning its path.
+/// On multiple matches, the lexicographically first branch name wins.
+pub fn find_worktree_path(pattern: &str) -> Result<PathBuf, String> {
+    let glob_pattern = glob::Pattern::new(pattern)
+        .map_err(|e| format!("invalid glob pattern {pattern:?}: {e}"))?;
+
+    select_worktree(list_worktree_entries()?, pattern, &glob_pattern)
+}
+
+fn branch_names(entries: Vec<WorktreeEntry>) -> Vec<String> {
+    entries
+        .into_iter()
+        .filter_map(|entry| entry.branch)
+        .collect()
+}
+
+/// Lists the branch names of all worktrees, excluding worktrees with no
+/// checked-out branch (detached HEAD, bare worktrees), for shell completion.
+pub fn list_branches() -> Result<Vec<String>, String> {
+    Ok(branch_names(list_worktree_entries()?))
 }
 
 #[cfg(test)]
@@ -90,6 +107,17 @@ mod tests {
     use super::*;
 
     const SAMPLE: &str = "worktree /repo\nHEAD aaaa\nbranch refs/heads/main\n\nworktree /repo/.claude/worktrees/foo-bar\nHEAD bbbb\nbranch refs/heads/foo-bar\n\nworktree /repo/.claude/worktrees/foo-baz\nHEAD cccc\nbranch refs/heads/foo-baz\n\nworktree /repo/detached\nHEAD dddd\ndetached\n";
+
+    #[test]
+    fn branch_filter_excludes_detached_worktrees() {
+        let branches = branch_names(parse_porcelain(SAMPLE));
+        assert_eq!(branches, vec!["main", "foo-bar", "foo-baz"]);
+    }
+
+    #[test]
+    fn branch_names_of_no_worktrees_is_empty() {
+        assert_eq!(branch_names(Vec::new()), Vec::<String>::new());
+    }
 
     #[test]
     fn parses_branches_and_paths() {
