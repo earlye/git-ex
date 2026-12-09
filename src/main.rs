@@ -1,3 +1,6 @@
+mod repo;
+mod repos;
+mod signing_key;
 mod worktree;
 
 use clap::{Parser, Subcommand};
@@ -18,6 +21,12 @@ enum TopCommand {
         #[command(subcommand)]
         command: WorktreeCommand,
     },
+    /// Interactively select a GPG signing key for git commits
+    SigningKey(signing_key::Args),
+    /// Interactive overview of git repos in the current directory
+    Repos,
+    /// Interactive branch and status for a single git repository
+    Repo(repo::Args),
 }
 
 #[derive(Subcommand)]
@@ -141,25 +150,32 @@ fn format_branches(branches: Vec<String>) -> String {
     branches.join("\n")
 }
 
+/// Runs a worktree subcommand, returning the text to print on stdout.
+fn run_worktree(command: WorktreeCommand) -> Result<String, String> {
+    match command {
+        WorktreeCommand::Cd { pattern } => {
+            worktree::find_worktree_path(&pattern).map(|p| p.display().to_string())
+        }
+        WorktreeCommand::CdFunc { shell, name } => std::env::current_exe()
+            .map_err(|e| format!("failed to determine current executable path: {e}"))
+            .and_then(|exe| worktree_cd_func(shell, &name, &exe)),
+        WorktreeCommand::Branches => worktree::list_branches().map(format_branches),
+    }
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    // The interactive commands draw their own UI and print their own output,
+    // so only the worktree commands hand back text to print here.
     let result = match cli.command {
-        TopCommand::Worktree { command } => match command {
-            WorktreeCommand::Cd { pattern } => {
-                worktree::find_worktree_path(&pattern).map(|p| p.display().to_string())
-            }
-            WorktreeCommand::CdFunc { shell, name } => std::env::current_exe()
-                .map_err(|e| format!("failed to determine current executable path: {e}"))
-                .and_then(|exe| worktree_cd_func(shell, &name, &exe)),
-            WorktreeCommand::Branches => worktree::list_branches().map(format_branches),
-        },
+        TopCommand::Worktree { command } => run_worktree(command).map(|text| println!("{text}")),
+        TopCommand::SigningKey(args) => signing_key::run(args).map_err(|e| e.to_string()),
+        TopCommand::Repos => repos::run().map_err(|e| e.to_string()),
+        TopCommand::Repo(args) => repo::run(args).map_err(|e| e.to_string()),
     };
 
     match result {
-        Ok(text) => {
-            println!("{text}");
-            ExitCode::SUCCESS
-        }
+        Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("git-ex: {err}");
             ExitCode::FAILURE
@@ -480,6 +496,28 @@ printf '%s\n' "${{COMPREPLY[@]}}""#
                 command: WorktreeCommand::Branches
             }
         ));
+    }
+
+    #[test]
+    fn cli_parses_signing_key_subcommand_and_its_flags() {
+        let cli = Cli::try_parse_from(["git-ex", "signing-key"]).unwrap();
+        assert!(matches!(cli.command, TopCommand::SigningKey(_)));
+        assert!(Cli::try_parse_from(["git-ex", "signing-key", "--global"]).is_ok());
+        assert!(Cli::try_parse_from(["git-ex", "signing-key", "--local"]).is_ok());
+    }
+
+    #[test]
+    fn cli_parses_repos_subcommand() {
+        let cli = Cli::try_parse_from(["git-ex", "repos"]).unwrap();
+        assert!(matches!(cli.command, TopCommand::Repos));
+    }
+
+    #[test]
+    fn cli_parses_repo_subcommand_with_optional_path() {
+        let cli = Cli::try_parse_from(["git-ex", "repo"]).unwrap();
+        assert!(matches!(cli.command, TopCommand::Repo(_)));
+        assert!(Cli::try_parse_from(["git-ex", "repo", "some/path"]).is_ok());
+        assert!(Cli::try_parse_from(["git-ex", "repo", "a", "b"]).is_err());
     }
 
     #[test]
