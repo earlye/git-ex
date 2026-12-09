@@ -23,28 +23,24 @@ that it finds on `$PATH`. It currently ships three plugins:
 Each plugin has its own `Cargo.toml`, `Makefile`, and `README.md` under
 `src/<name>/`.
 
-git-interactive is also distributed: there is a Homebrew formula
-template (`homebrew/git-interactive.rb.template`, installed via
-`brew tap earlye/tap` and `brew install git-interactive`) and a GitHub
-Actions release workflow (`.github/workflows/release.yml`) that builds
-on every push to `main`. git-ex has neither of these yet.
+## Decisions
 
-## Open questions
-
-These were not discussed; they need answers before implementation.
-
-- Where the commands land in git-ex's CLI: under one `git-ex
-  interactive` group, or as top-level subcommands (`git-ex repos`,
-  `git-ex signing-key`, and so on).
-- Whether git-ex keeps the `$PATH` plugin discovery that the dispatcher
-  provides, or drops it.
-- How existing Homebrew users move over: a final git-interactive
-  release that points at git-ex, a deprecation notice in the formula,
-  or simply removing the formula from `earlye/tap`.
-- What "retire" means for the GitHub repo: archive it, or add a README
-  pointer to git-ex first.
-- Whether git-ex needs its own release workflow and Homebrew formula as
-  part of this work, or as a separate issue.
+- **Command placement:** the commands become top-level git-ex
+  subcommands, not a `git-ex interactive` group. Because git runs any
+  `git-<name>` on `$PATH` as `git <name>`, this means that
+  `git ex signing-key`, `git ex repos`, and `git ex repo` work once this
+  issue is done.
+- **Dispatcher:** the `git-interactive` dispatcher and its
+  `git-interactive-*` plugin discovery are not ported. git's own
+  plugin system already finds `git-ex`, so git-ex does not need a
+  second layer of discovery.
+- **Installation:** `cargo install --path .`, the same as git-ex today.
+  The Homebrew formula and release workflow in git-interactive only
+  ever had one real user (the repo owner), so no migration path is
+  needed for Homebrew users.
+- **Retiring the old repo:** update git-interactive's README to point
+  at git-ex, then archive the repo on GitHub.
+- **Out of scope:** a release workflow or Homebrew formula for git-ex.
 
 ## Relevant files
 
@@ -54,6 +50,3 @@ These were not discussed; they need answers before implementation.
   and the current plugin list.
 - `../git-interactive/src/git-interactive*/src/main.rs` — the code to
   port.
-- `../git-interactive/homebrew/git-interactive.rb.template` and
-  `../git-interactive/.github/workflows/release.yml` — the
-  distribution setup that retiring the repo affects.
