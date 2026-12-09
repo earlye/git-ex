@@ -1,6 +1,8 @@
+mod git;
 mod repo;
 mod repos;
 mod signing_key;
+mod tui;
 mod worktree;
 
 use clap::{Parser, Subcommand};
@@ -23,7 +25,7 @@ enum TopCommand {
     },
     /// Interactively select a GPG signing key for git commits
     SigningKey(signing_key::Args),
-    /// Interactive overview of git repos in the current directory
+    /// Interactive overview of the git repos directly under the current directory
     Repos,
     /// Interactive branch and status for a single git repository
     Repo(repo::Args),
@@ -504,6 +506,7 @@ printf '%s\n' "${{COMPREPLY[@]}}""#
         assert!(matches!(cli.command, TopCommand::SigningKey(_)));
         assert!(Cli::try_parse_from(["git-ex", "signing-key", "--global"]).is_ok());
         assert!(Cli::try_parse_from(["git-ex", "signing-key", "--local"]).is_ok());
+        assert!(Cli::try_parse_from(["git-ex", "signing-key", "--global", "--local"]).is_err());
     }
 
     #[test]

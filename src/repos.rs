@@ -1,8 +1,9 @@
-//! `git-ex repos` — browse sibling directories as git workspaces.
+//! `git-ex repos` — list the immediate subdirectories of the current directory,
+//! with the branch and dirty state of each one that is a git repo.
 
 use std::io::{self, stdout};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -16,17 +17,16 @@ use ratatui::prelude::*;
 use ratatui::widgets::{Block, Borders, List, ListItem, ListState};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-/// `path` on Scanning/NotGit is kept for symmetry with Git rows and future use.
-#[allow(dead_code)]
+use crate::git::{branch_display, is_dirty, is_git_repo};
+use crate::tui::truncate_to_width;
+
 #[derive(Clone, Debug)]
 enum Row {
     Scanning {
         name: String,
-        path: PathBuf,
     },
     NotGit {
         name: String,
-        path: PathBuf,
     },
     Git {
         name: String,
@@ -45,11 +45,6 @@ struct App {
     mode: AppMode,
     /// Updates from background probes: (index, new row).
     rx: mpsc::Receiver<(usize, Row)>,
-}
-
-#[derive(Clone)]
-enum RunOutcome {
-    Quit,
 }
 
 pub fn run() -> io::Result<()> {
@@ -98,10 +93,7 @@ pub fn run() -> io::Result<()> {
                 .and_then(|n| n.to_str())
                 .unwrap_or("")
                 .to_string();
-            Row::Scanning {
-                name,
-                path: p.clone(),
-            }
+            Row::Scanning { name }
         })
         .collect();
 
@@ -117,8 +109,7 @@ pub fn run() -> io::Result<()> {
     };
 
     enable_raw_mode()?;
-    // Fullscreen on the alternate screen avoids `Viewport::Inline` injecting newlines into the
-    // shell scrollback (which looked like duplicate/garbled output below the bordered area).
+    // Use the alternate screen. An inline viewport writes newlines into the shell scrollback.
     execute!(stdout(), EnterAlternateScreen)?;
     let mut terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
 
@@ -128,12 +119,7 @@ pub fn run() -> io::Result<()> {
     execute!(stdout(), LeaveAlternateScreen)?;
     disable_raw_mode()?;
 
-    match result {
-        Ok(RunOutcome::Quit) => {}
-        Err(e) => return Err(e),
-    }
-
-    Ok(())
+    result
 }
 
 /// Minimum display width for middle elision (`a…b`); below this, use prefix-only [`truncate_to_width`].
@@ -141,28 +127,6 @@ const MIN_MIDDLE_ELISION_WIDTH: u16 = 5;
 
 fn display_width_str(s: &str) -> usize {
     s.width()
-}
-
-/// One visual line, truncated to `max_width` display columns (prefix + U+2026 when cut).
-fn truncate_to_width(s: &str, max_width: u16) -> String {
-    let max = max_width as usize;
-    if max == 0 {
-        return String::new();
-    }
-    let mut width = 0usize;
-    let mut out = String::new();
-    for ch in s.chars() {
-        let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
-        if width + cw > max {
-            if width < max {
-                out.push('…');
-            }
-            break;
-        }
-        width += cw;
-        out.push(ch);
-    }
-    out
 }
 
 /// Pad on the right with ASCII spaces until display width is `target_width` (for fixed columns).
@@ -286,10 +250,7 @@ fn format_top_level_row(row: &Row, content_w: u16) -> String {
     }
 }
 
-fn run_app(
-    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
-    app: &mut App,
-) -> io::Result<RunOutcome> {
+fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) -> io::Result<()> {
     let mut needs_draw = true;
     loop {
         while let Ok((idx, row)) = app.rx.try_recv() {
@@ -322,14 +283,14 @@ fn run_app(
                 }
 
                 if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
-                    return Ok(RunOutcome::Quit);
+                    return Ok(());
                 }
 
                 let App { mode, rows, rx: _ } = app;
 
                 match mode {
                     AppMode::TopLevel { list_state } => match key.code {
-                        KeyCode::Char('q') | KeyCode::Esc => return Ok(RunOutcome::Quit),
+                        KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
                         KeyCode::Up => {
                             move_selection(list_state, rows.len(), -1);
                         }
@@ -380,7 +341,7 @@ fn move_selection(list_state: &mut ListState, len: usize, delta: i32) {
 
 fn probe_repo(name: String, path: PathBuf) -> Row {
     if !is_git_repo(&path) {
-        return Row::NotGit { name, path };
+        return Row::NotGit { name };
     }
     let branch_label = match branch_display(&path) {
         Ok(s) => s,
@@ -416,96 +377,20 @@ fn refresh_git_row(row: &Row) -> io::Result<Row> {
     }
 }
 
-fn is_git_repo(path: &Path) -> bool {
-    Command::new("git")
-        .arg("-C")
-        .arg(path)
-        .args(["rev-parse", "--is-inside-work-tree"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .map(|o| {
-            o.status.success()
-                && String::from_utf8_lossy(&o.stdout)
-                    .trim()
-                    .eq_ignore_ascii_case("true")
-        })
-        .unwrap_or(false)
-}
-
-fn is_detached(path: &Path) -> bool {
-    // `Command::status()` inherits stderr by default; git prints errors (e.g. detached HEAD) to the TUI.
-    !git_cmd_status(path, &["symbolic-ref", "-q", "HEAD"])
-        .map(|s| s.success())
-        .unwrap_or(false)
-}
-
-fn branch_display(path: &Path) -> io::Result<String> {
-    if is_detached(path) {
-        let o = git_c(path, &["rev-parse", "--short", "HEAD"])?;
-        if !o.status.success() {
-            return Err(io::Error::other("git rev-parse failed"));
-        }
-        let short = String::from_utf8_lossy(&o.stdout).trim().to_string();
-        return Ok(format!("<detached-{}>", short));
-    }
-    let o = git_c(path, &["rev-parse", "--abbrev-ref", "HEAD"])?;
-    if !o.status.success() {
-        return Err(io::Error::other("git rev-parse failed"));
-    }
-    Ok(String::from_utf8_lossy(&o.stdout).trim().to_string())
-}
-
-/// Run `git -C path ...`, capturing stdout/stderr (nothing printed to the terminal).
-fn git_c(path: &Path, args: &[&str]) -> io::Result<std::process::Output> {
-    Command::new("git")
-        .arg("-C")
-        .arg(path)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-}
-
-/// Exit status only; discard all git output so nothing leaks onto the alternate screen.
-fn git_cmd_status(path: &Path, args: &[&str]) -> io::Result<std::process::ExitStatus> {
-    Command::new("git")
-        .arg("-C")
-        .arg(path)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-}
-
-fn is_dirty(path: &Path) -> io::Result<bool> {
-    let o = git_c(path, &["status", "--porcelain"])?;
-    if !o.status.success() {
-        return Err(io::Error::other("git status failed"));
-    }
-    Ok(!o.stdout.is_empty())
-}
-
 /// Runs `git-ex repo <repo_path>` as a child process (this same executable), with the
 /// parent TUI suspended while the child owns the terminal.
 fn suspend_tui_run_repo(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     repo_path: &Path,
 ) -> io::Result<()> {
+    let exe = std::env::current_exe()?;
     execute!(stdout(), LeaveAlternateScreen)?;
     disable_raw_mode()?;
-    let status = Command::new(std::env::current_exe()?)
-        .arg("repo")
-        .arg(repo_path)
-        .status()?;
+    let status = Command::new(exe).arg("repo").arg(repo_path).status();
     enable_raw_mode()?;
     execute!(stdout(), EnterAlternateScreen)?;
     terminal.clear()?;
-    let _ = status;
-    Ok(())
+    status.map(|_| ())
 }
 
 fn draw(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
@@ -533,4 +418,103 @@ fn draw_top_level(frame: &mut Frame<'_>, area: Rect, rows: &[Row], list_state: &
         .highlight_symbol(">");
 
     frame.render_stateful_widget(list, area, list_state);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fit_width_keeps_a_string_that_fits() {
+        assert_eq!(fit_width("abc", 3), "abc");
+        assert_eq!(fit_width("abc", 0), "");
+    }
+
+    #[test]
+    fn fit_width_elides_the_middle_when_there_is_room() {
+        assert_eq!(fit_width("abcdefghij", 5), "ab…ij");
+        assert_eq!(fit_width("abcdefghij", 6), "ab…hij");
+    }
+
+    #[test]
+    fn fit_width_keeps_a_prefix_when_too_narrow_for_middle_elision() {
+        assert_eq!(fit_width("abcdefghij", 4), "abc…");
+        assert_eq!(fit_width("abcdefghij", 1), "…");
+    }
+
+    #[test]
+    fn fit_width_never_exceeds_the_maximum() {
+        for s in ["abcdefghijklmnop", "日本語のテキストです", "a日b本c語d"] {
+            for max in 0..=20u16 {
+                let out = fit_width(s, max);
+                assert!(
+                    out.width() <= max as usize,
+                    "width {} > {max} for {out:?}",
+                    out.width()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn elide_middle_keeps_both_ends() {
+        assert_eq!(elide_middle("abc", 5), "abc");
+        assert_eq!(elide_middle("abcdefghij", 7), "abc…hij");
+        assert_eq!(elide_middle("abcdefghij", 2), "…j");
+    }
+
+    #[test]
+    fn top_level_row_shows_status_name_and_branch() {
+        let git = |dirty| Row::Git {
+            name: "app".to_string(),
+            path: PathBuf::from("/work/app"),
+            branch_label: "main".to_string(),
+            dirty,
+        };
+        // 2 status columns, the name padded to 60% of the remaining 17, a space, the branch.
+        assert_eq!(format_top_level_row(&git(false), 20), "  app        main");
+        assert_eq!(format_top_level_row(&git(true), 20), "* app        main");
+        let scanning = Row::Scanning {
+            name: "app".to_string(),
+        };
+        assert_eq!(format_top_level_row(&scanning, 20), "% app        <sc…ng>");
+        let not_git = Row::NotGit {
+            name: "app".to_string(),
+        };
+        assert_eq!(format_top_level_row(&not_git, 20), "! app        <no…it>");
+    }
+
+    #[test]
+    fn top_level_row_never_exceeds_the_requested_width() {
+        let rows = [
+            Row::Scanning {
+                name: "a-directory-with-a-long-name".to_string(),
+            },
+            Row::NotGit {
+                name: "日本語のディレクトリ".to_string(),
+            },
+            Row::Git {
+                name: "a-directory-with-a-long-name".to_string(),
+                path: PathBuf::from("/work/a-directory-with-a-long-name"),
+                branch_label: "feature/a-branch-with-a-long-name".to_string(),
+                dirty: true,
+            },
+            Row::Git {
+                name: "日本語のディレクトリ".to_string(),
+                path: PathBuf::from("/work/x"),
+                branch_label: "機能/長い名前のブランチ".to_string(),
+                dirty: false,
+            },
+        ];
+        for row in &rows {
+            for width in 0..=12u16 {
+                let line = format_top_level_row(row, width);
+                assert!(
+                    line.width() <= width as usize,
+                    "width {} > {width} for {line:?}",
+                    line.width()
+                );
+            }
+        }
+    }
 }

@@ -16,27 +16,37 @@ use ratatui::{
 #[derive(clap::Args)]
 pub struct Args {
     /// Set signing key in global git config instead of local
-    #[arg(long, default_value_t = false)]
+    #[arg(long, conflicts_with = "local")]
     global: bool,
 
     /// Set signing key in local git config (default)
-    #[arg(long, default_value_t = false)]
+    #[arg(long)]
     local: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 struct GpgKey {
     key_id: String,
     uid: String,
 }
 
-fn get_gpg_keys() -> Vec<GpgKey> {
+fn get_gpg_keys() -> io::Result<Vec<GpgKey>> {
     let output = Command::new("gpg")
         .args(["--list-secret-keys", "--keyid-format", "long"])
         .output()
-        .expect("Failed to execute gpg");
+        .map_err(|e| io::Error::new(e.kind(), format!("failed to run gpg: {e}")))?;
+    if !output.status.success() {
+        return Err(io::Error::other(format!(
+            "gpg --list-secret-keys failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(parse_gpg_keys(&String::from_utf8_lossy(&output.stdout)))
+}
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
+/// Parses `gpg --list-secret-keys --keyid-format long` output into one entry
+/// per secret key, with the first uid of that key.
+fn parse_gpg_keys(stdout: &str) -> Vec<GpgKey> {
     let mut keys = Vec::new();
     let mut current_key_id: Option<String> = None;
 
@@ -53,7 +63,6 @@ fn get_gpg_keys() -> Vec<GpgKey> {
             && line.contains("[")
             && let Some(key_id) = current_key_id.take()
         {
-            // Extract the part after the trust level bracket
             let uid = line
                 .split(']')
                 .nth(1)
@@ -89,23 +98,21 @@ fn set_signing_key(key_id: &str, global: bool) -> io::Result<()> {
         cmd.arg("--global");
     }
     cmd.args(["user.signingkey", key_id]);
-    // `status()` inherits stderr by default; git could print into the TUI.
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
 
-    let status = cmd.status()?;
-    if !status.success() {
-        return Err(io::Error::other("Failed to set signing key"));
+    let output = cmd.stdin(Stdio::null()).output()?;
+    if !output.status.success() {
+        return Err(io::Error::other(format!(
+            "git config user.signingkey failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
     }
     Ok(())
 }
 
 pub fn run(args: Args) -> io::Result<()> {
-    // --local is default, --global overrides
-    let global = args.global && !args.local;
+    let global = args.global;
 
-    let keys = get_gpg_keys();
+    let keys = get_gpg_keys()?;
     if keys.is_empty() {
         eprintln!("No GPG secret keys found.");
         return Ok(());
@@ -113,13 +120,11 @@ pub fn run(args: Args) -> io::Result<()> {
 
     let current_key = get_current_signing_key(global);
 
-    // Find index of current key
     let initial_index = current_key
         .as_ref()
         .and_then(|ck| keys.iter().position(|k| k.key_id == *ck))
         .unwrap_or(0);
 
-    // Setup terminal with inline viewport
     enable_raw_mode()?;
     let backend = CrosstermBackend::new(stdout());
     let options = TerminalOptions {
@@ -132,7 +137,6 @@ pub fn run(args: Args) -> io::Result<()> {
 
     let result = run_app(&mut terminal, &keys, &mut list_state, &current_key);
 
-    // Clear the inline viewport and restore terminal
     terminal.clear()?;
     disable_raw_mode()?;
 
@@ -206,5 +210,73 @@ fn run_app(
                 _ => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(key_id: &str, uid: &str) -> GpgKey {
+        GpgKey {
+            key_id: key_id.to_string(),
+            uid: uid.to_string(),
+        }
+    }
+
+    #[test]
+    fn parses_two_keys() {
+        let out = "\
+/home/me/.gnupg/pubring.kbx
+---------------------------
+sec   rsa4096/AAAA1111BBBB2222 2023-01-01 [SC]
+      0123456789ABCDEF0123456789ABCDEFAAAA1111
+uid                 [ultimate] Ada Example <ada@example.com>
+ssb   rsa4096/CCCC3333DDDD4444 2023-01-01 [E]
+
+sec   ed25519/EEEE5555FFFF6666 2024-02-02 [SC]
+      FEDCBA9876543210FEDCBA9876543210EEEE5555
+uid                 [ unknown] Bob Example <bob@example.com>
+";
+        assert_eq!(
+            parse_gpg_keys(out),
+            vec![
+                key("AAAA1111BBBB2222", "Ada Example <ada@example.com>"),
+                key("EEEE5555FFFF6666", "Bob Example <bob@example.com>"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_key_with_two_uids_is_listed_once_with_its_first_uid() {
+        let out = "\
+sec   rsa4096/AAAA1111BBBB2222 2023-01-01 [SC]
+      0123456789ABCDEF0123456789ABCDEFAAAA1111
+uid                 [ultimate] Ada Example <ada@example.com>
+uid                 [ultimate] Ada Example <ada@work.example.com>
+ssb   rsa4096/CCCC3333DDDD4444 2023-01-01 [E]
+";
+        assert_eq!(
+            parse_gpg_keys(out),
+            vec![key("AAAA1111BBBB2222", "Ada Example <ada@example.com>")]
+        );
+    }
+
+    #[test]
+    fn parses_a_sec_line_with_an_expiry_date() {
+        let out = "\
+sec   rsa4096/AAAA1111BBBB2222 2023-01-01 [SC] [expires: 2027-01-01]
+      0123456789ABCDEF0123456789ABCDEFAAAA1111
+uid                 [ultimate] Ada Example <ada@example.com>
+";
+        assert_eq!(
+            parse_gpg_keys(out),
+            vec![key("AAAA1111BBBB2222", "Ada Example <ada@example.com>")]
+        );
+    }
+
+    #[test]
+    fn empty_output_has_no_keys() {
+        assert_eq!(parse_gpg_keys(""), Vec::new());
     }
 }

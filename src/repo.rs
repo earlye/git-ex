@@ -13,7 +13,9 @@ use crossterm::terminal::{
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::prelude::*;
 use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph};
-use unicode_width::UnicodeWidthChar;
+
+use crate::git::{branch_display, git_c, git_cmd_status, is_dirty, is_git_repo};
+use crate::tui::truncate_to_width;
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -89,11 +91,11 @@ enum AppMode {
         /// macOS: Option+i / nearby Option chords can enqueue stray symbols (`ˆ`, `¨`, …); skip until real input.
         suppress_macos_option_i_ghost: bool,
     },
-    /// Status-column hotkey help (Esc dismisses).
+    /// Status-column hotkey help (Esc or q dismisses).
     StatusHelp {
         repo_idx: usize,
     },
-    /// Create branch from current HEAD (`git switch -c`); opened from branch panel **Alt+b**.
+    /// Create branch from current HEAD (`git switch -c`); opened from branch panel Alt+b.
     BranchCreateEdit {
         repo_idx: usize,
         buffer: String,
@@ -112,19 +114,16 @@ struct App {
     pending_mode: Option<AppMode>,
 }
 
-#[derive(Clone)]
-enum RunOutcome {
-    Quit,
-}
-
 pub fn run(args: Args) -> io::Result<()> {
     let raw_path = args.path.unwrap_or_else(|| PathBuf::from("."));
     let path = std::fs::canonicalize(&raw_path)
         .map_err(|e| io::Error::new(e.kind(), format!("{}: {}", raw_path.display(), e)))?;
 
     if !is_git_repo(&path) {
-        eprintln!("Not a git repository: {}", path.display());
-        std::process::exit(1);
+        return Err(io::Error::other(format!(
+            "Not a git repository: {}",
+            path.display()
+        )));
     }
 
     let name = path
@@ -135,7 +134,7 @@ pub fn run(args: Args) -> io::Result<()> {
     let row = probe_repo(name, path);
 
     let (tw, _) = crossterm::terminal::size()?;
-    // inner list width ≈ tw − border; content column ≈ inner − 1 for `>` highlight prefix
+    // Refuse to start on a terminal too narrow to draw.
     let min_content = tw.saturating_sub(2).saturating_sub(1);
     if min_content < 1 {
         eprintln!("Terminal isn't wide enough to display.");
@@ -152,8 +151,7 @@ pub fn run(args: Args) -> io::Result<()> {
     };
 
     enable_raw_mode()?;
-    // Fullscreen on the alternate screen avoids `Viewport::Inline` injecting newlines into the
-    // shell scrollback (which looked like duplicate/garbled output below the bordered area).
+    // Use the alternate screen. An inline viewport writes newlines into the shell scrollback.
     execute!(stdout(), EnterAlternateScreen)?;
     let mut terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
 
@@ -163,34 +161,7 @@ pub fn run(args: Args) -> io::Result<()> {
     execute!(stdout(), LeaveAlternateScreen)?;
     disable_raw_mode()?;
 
-    match result {
-        Ok(RunOutcome::Quit) => {}
-        Err(e) => return Err(e),
-    }
-
-    Ok(())
-}
-
-/// One visual line, truncated to `max_width` display columns (prefix + U+2026 when cut).
-fn truncate_to_width(s: &str, max_width: u16) -> String {
-    let max = max_width as usize;
-    if max == 0 {
-        return String::new();
-    }
-    let mut width = 0usize;
-    let mut out = String::new();
-    for ch in s.chars() {
-        let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
-        if width + cw > max {
-            if width < max {
-                out.push('…');
-            }
-            break;
-        }
-        width += cw;
-        out.push(ch);
-    }
-    out
+    result
 }
 
 fn truncate_lines(s: &str, max_width: u16) -> String {
@@ -251,10 +222,7 @@ fn ensure_status_scroll_visible(
     *scroll = (*scroll).min(max_scroll);
 }
 
-fn run_app(
-    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
-    app: &mut App,
-) -> io::Result<RunOutcome> {
+fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) -> io::Result<()> {
     let mut needs_draw = true;
     loop {
         if needs_draw {
@@ -281,7 +249,7 @@ fn run_app(
                 }
 
                 if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
-                    return Ok(RunOutcome::Quit);
+                    return Ok(());
                 }
 
                 let App {
@@ -492,7 +460,7 @@ fn run_app(
                         if !alt_status_handled && !alt_branch_handled {
                             match key.code {
                                 KeyCode::Esc => {
-                                    return Ok(RunOutcome::Quit);
+                                    return Ok(());
                                 }
                                 KeyCode::Left => {
                                     let prev_focus = *focus;
@@ -897,79 +865,6 @@ fn refresh_git_row(row: &Row) -> io::Result<Row> {
     })
 }
 
-fn is_git_repo(path: &Path) -> bool {
-    Command::new("git")
-        .arg("-C")
-        .arg(path)
-        .args(["rev-parse", "--is-inside-work-tree"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .map(|o| {
-            o.status.success()
-                && String::from_utf8_lossy(&o.stdout)
-                    .trim()
-                    .eq_ignore_ascii_case("true")
-        })
-        .unwrap_or(false)
-}
-
-fn is_detached(path: &Path) -> bool {
-    // `Command::status()` inherits stderr by default; git prints errors (e.g. detached HEAD) to the TUI.
-    !git_cmd_status(path, &["symbolic-ref", "-q", "HEAD"])
-        .map(|s| s.success())
-        .unwrap_or(false)
-}
-
-fn branch_display(path: &Path) -> io::Result<String> {
-    if is_detached(path) {
-        let o = git_c(path, &["rev-parse", "--short", "HEAD"])?;
-        if !o.status.success() {
-            return Err(io::Error::other("git rev-parse failed"));
-        }
-        let short = String::from_utf8_lossy(&o.stdout).trim().to_string();
-        return Ok(format!("<detached-{}>", short));
-    }
-    let o = git_c(path, &["rev-parse", "--abbrev-ref", "HEAD"])?;
-    if !o.status.success() {
-        return Err(io::Error::other("git rev-parse failed"));
-    }
-    Ok(String::from_utf8_lossy(&o.stdout).trim().to_string())
-}
-
-/// Run `git -C path ...`, capturing stdout/stderr (nothing printed to the terminal).
-fn git_c(path: &Path, args: &[&str]) -> io::Result<std::process::Output> {
-    Command::new("git")
-        .arg("-C")
-        .arg(path)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-}
-
-/// Exit status only; discard all git output so nothing leaks onto the alternate screen.
-fn git_cmd_status(path: &Path, args: &[&str]) -> io::Result<std::process::ExitStatus> {
-    Command::new("git")
-        .arg("-C")
-        .arg(path)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-}
-
-fn is_dirty(path: &Path) -> io::Result<bool> {
-    let o = git_c(path, &["status", "--porcelain"])?;
-    if !o.status.success() {
-        return Err(io::Error::other("git status failed"));
-    }
-    Ok(!o.stdout.is_empty())
-}
-
 /// Raw `git status --porcelain` output (may be empty when clean).
 fn git_status_porcelain(path: &Path) -> io::Result<String> {
     let o = git_c(path, &["status", "--porcelain"])?;
@@ -980,35 +875,97 @@ fn git_status_porcelain(path: &Path) -> io::Result<String> {
 }
 
 /// True when the index column (first porcelain character) shows a staged change.
-/// Workspace-only changes (` M`), untracked (`?…`), and ignored lines use false.
+/// Workspace-only changes (` M`), untracked (`??`), and ignored (`!!`) lines use false.
 fn porcelain_line_has_staged_index(line: &str) -> bool {
-    let x = line.chars().next().unwrap_or(' ');
-    if x == '?' {
-        return false;
-    }
-    x != ' '
+    !matches!(line.chars().next(), None | Some(' ' | '?' | '!'))
 }
 
-/// Path segment from a v1 `git status --porcelain` line (two status chars, space, then path or rename).
+/// Reads a path that git wrote in its C-style quoting: double quotes around the path, with
+/// `\"`, `\\`, `\a \b \f \n \r \t \v`, and three-digit octal escapes that each stand for one byte.
+///
+/// `s` must start with the opening quote. Returns the path and the text after the closing
+/// quote, or `None` when the quoting is malformed. Bytes that are not valid UTF-8 are replaced
+/// with U+FFFD.
+fn unquote_git_path(s: &str) -> Option<(String, &str)> {
+    let rest = s.strip_prefix('"')?;
+    let bytes = rest.as_bytes();
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                let path = String::from_utf8_lossy(&out).into_owned();
+                return Some((path, &rest[i + 1..]));
+            }
+            b'\\' => {
+                let escape = *bytes.get(i + 1)?;
+                i += 2;
+                out.push(match escape {
+                    b'"' => b'"',
+                    b'\\' => b'\\',
+                    b'a' => 0x07,
+                    b'b' => 0x08,
+                    b'f' => 0x0c,
+                    b'n' => b'\n',
+                    b'r' => b'\r',
+                    b't' => b'\t',
+                    b'v' => 0x0b,
+                    b'0'..=b'3' => {
+                        let low = bytes.get(i..i + 2)?;
+                        if !low.iter().all(|d| (b'0'..=b'7').contains(d)) {
+                            return None;
+                        }
+                        i += 2;
+                        ((escape - b'0') << 6) | ((low[0] - b'0') << 3) | (low[1] - b'0')
+                    }
+                    _ => return None,
+                });
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    None
+}
+
+/// The path from a v1 `git status --porcelain` line: two status characters, a space, then
+/// either `PATH` or, for a rename or copy, `ORIG -> PATH`. Returns `PATH` with git's quoting
+/// removed, so the result can be passed to git as a path.
 fn parse_porcelain_path(line: &str) -> Option<String> {
-    let line = line.trim_end();
     let mut chars = line.chars();
-    let _ = chars.next()?;
-    let _ = chars.next()?;
-    let sp = chars.next()?;
-    if sp != ' ' {
+    let x = chars.next()?;
+    let y = chars.next()?;
+    if chars.next()? != ' ' {
         return None;
     }
-    let rest: String = chars.collect();
-    let rest = rest.trim_start();
-    if rest.is_empty() {
-        return None;
-    }
-    if rest.contains(" -> ") {
-        rest.split(" -> ").last().map(|s| s.trim().to_string())
+    let rest = chars.as_str();
+
+    let has_orig_path = matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C');
+    let field = if has_orig_path {
+        // Git quotes a path that contains a space, so in an unquoted `ORIG` the first ` -> `
+        // is the separator.
+        let after_orig = if rest.starts_with('"') {
+            unquote_git_path(rest)?.1
+        } else {
+            &rest[rest.find(" -> ")?..]
+        };
+        after_orig.strip_prefix(" -> ")?
     } else {
-        Some(rest.to_string())
-    }
+        rest
+    };
+
+    let path = if field.starts_with('"') {
+        let (path, tail) = unquote_git_path(field)?;
+        if !tail.is_empty() {
+            return None;
+        }
+        path
+    } else {
+        field.to_string()
+    };
+    (!path.is_empty()).then_some(path)
 }
 
 fn porcelain_line_at(path: &Path, line_index: usize) -> io::Result<Option<String>> {
@@ -1051,18 +1008,27 @@ fn trim_gitignore_trailing_ghosts(s: &str) -> &str {
     t
 }
 
+/// Appends `line` to the repository's `.gitignore` as a line of its own, creating the file if
+/// it does not exist. A blank `line` does nothing.
 fn append_gitignore_line(repo_root: &Path, line: &str) -> io::Result<()> {
-    let p = repo_root.join(".gitignore");
-    let mut f = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&p)?;
     let t = line.trim();
     if t.is_empty() {
         return Ok(());
     }
-    writeln!(f, "{t}")?;
-    Ok(())
+    let p = repo_root.join(".gitignore");
+    let last_line_is_unterminated = match std::fs::read(&p) {
+        Ok(existing) => !existing.is_empty() && !existing.ends_with(b"\n"),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e),
+    };
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&p)?;
+    if last_line_is_unterminated {
+        writeln!(f)?;
+    }
+    writeln!(f, "{t}")
 }
 
 fn gitignore_insert_char(buffer: &mut String, cursor_char: &mut usize, c: char) {
@@ -1238,7 +1204,7 @@ fn has_staged_changes(repo: &Path) -> io::Result<bool> {
     match s.code() {
         Some(0) => Ok(false),
         Some(1) => Ok(true),
-        _ => Err(io::Error::other("git diff --cached")),
+        _ => Err(io::Error::other("git diff --cached failed")),
     }
 }
 
@@ -1253,20 +1219,23 @@ fn comment_diff_lines(diff: &str) -> String {
     diff.lines().map(|line| format!("# {line}\n")).collect()
 }
 
-/// Builds the initial `git commit -e -m` text: help block, `# <branch>`, then commented `git diff` output.
+/// Builds the initial `git commit -e -m` text: help block, `# <branch>`, then the commented
+/// staged diff. The branch line is `# HEAD` on a detached HEAD.
 fn build_commit_initial_message(repo: &Path) -> io::Result<String> {
-    let branch_o = git_c(repo, &["rev-parse", "--abbrev-ref", "HEAD"])?;
-    if !branch_o.status.success() {
-        return Err(io::Error::other("git rev-parse --abbrev-ref HEAD failed"));
-    }
-    let branch = String::from_utf8_lossy(&branch_o.stdout).trim().to_string();
+    let branch_o = git_c(repo, &["symbolic-ref", "--short", "-q", "HEAD"])?;
+    let branch = match branch_o.status.code() {
+        Some(0) => String::from_utf8_lossy(&branch_o.stdout).trim().to_string(),
+        // `symbolic-ref -q` exits 1 when HEAD is detached.
+        Some(1) => "HEAD".to_string(),
+        _ => return Err(io::Error::other("git symbolic-ref HEAD failed")),
+    };
     if branch.is_empty() {
         return Err(io::Error::other("empty branch ref"));
     }
 
     let diff_o = git_c(repo, &["--no-pager", "diff", "--cached"])?;
     if !diff_o.status.success() {
-        return Err(io::Error::other("git diff failed"));
+        return Err(io::Error::other("git diff --cached failed"));
     }
     let diff_raw = String::from_utf8_lossy(&diff_o.stdout);
     let diff_commented = comment_diff_lines(&diff_raw);
@@ -1642,7 +1611,8 @@ fn draw_confirm_file_reset(
         })
         .unwrap_or("?");
     let text = format!(
-        "Discard local changes to this file (git restore --source=HEAD)?\n\nRepo: {}\nFile: {}\n\nEnter = confirm   Esc = cancel",
+        "Discard working-tree changes to this file (git restore --source=HEAD)?\n\
+         Staged changes to the file are kept.\n\nRepo: {}\nFile: {}\n\nEnter = confirm   Esc = cancel",
         name, rel_path
     );
     let block = Block::default()
@@ -1662,10 +1632,9 @@ fn draw_confirm_commit_main(frame: &mut Frame<'_>, area: Rect, rows: &[Row], rep
         })
         .unwrap_or("?");
     let text = format!(
-        "You are on branch main. Committing directly to main is often discouraged.\n\n\
-         Proceed? The editor opens with a template: Git's default status block is off\n\
-         (commit.status=false); you get a short help comment, `# main`, then `git diff` with each line commented.\n\
-         Add your real message above or among those lines; all-comment aborts.\n\n\
+        "You are on branch main. Commit directly to main?\n\n\
+         The editor opens with the staged diff as comments. Write your message\n\
+         above it; a message with only comments aborts the commit.\n\n\
          Repo: {}\n\n\
          Enter = continue   Esc = cancel",
         name
@@ -1783,7 +1752,7 @@ fn draw_status_help(frame: &mut Frame<'_>, area: Rect, rows: &[Row], repo_idx: u
     let text = format!(
         "Status column hotkeys ({})\n\n\
          Alt+?     this help\n\
-         Alt+r     reset file to HEAD (confirm)\n\
+         Alt+r     restore working-tree file from HEAD (confirm)\n\
          Alt+Shift+r  reset whole repo: reset --hard && clean -fd (confirm)\n\
          Alt+a     git add (stage) selected path\n\
          Alt+u     unstage (restore --staged)\n\
@@ -1791,7 +1760,7 @@ fn draw_status_help(frame: &mut Frame<'_>, area: Rect, rows: &[Row], repo_idx: u
          Alt+i     add pattern to .gitignore\n\
          Alt+s     git stash push\n\
          Alt+p     git stash pop\n\
-         Alt+c     commit (staged; template + commented diff; commit.status=false)\n\n\
+         Alt+c     commit staged changes (editor shows the diff as comments)\n\n\
          Esc or q  dismiss",
         name
     );
@@ -1799,4 +1768,326 @@ fn draw_status_help(frame: &mut Frame<'_>, area: Rect, rows: &[Row], repo_idx: u
     let tw = block.inner(area).width.max(1);
     let p = Paragraph::new(truncate_lines(&text, tw)).block(block);
     frame.render_widget(p, area);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Creates an empty directory for one test and returns its path.
+    fn scratch_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "git-ex-repo-{label}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn path_of(line: &str) -> Option<String> {
+        parse_porcelain_path(line)
+    }
+
+    #[test]
+    fn porcelain_path_of_plain_lines() {
+        assert_eq!(path_of(" M src/a.rs").as_deref(), Some("src/a.rs"));
+        assert_eq!(path_of("?? dir/").as_deref(), Some("dir/"));
+        assert_eq!(path_of("A  é.txt").as_deref(), Some("é.txt"));
+    }
+
+    #[test]
+    fn porcelain_path_of_a_rename_is_the_new_path() {
+        assert_eq!(path_of("R  old.rs -> new.rs").as_deref(), Some("new.rs"));
+        assert_eq!(path_of("C  old.rs -> new.rs").as_deref(), Some("new.rs"));
+        assert_eq!(path_of(" R old.rs -> new.rs").as_deref(), Some("new.rs"));
+        assert_eq!(
+            path_of(r#"R  "a b.txt" -> "c d.txt""#).as_deref(),
+            Some("c d.txt")
+        );
+        assert_eq!(
+            path_of(r#"R  plain.txt -> "c d.txt""#).as_deref(),
+            Some("c d.txt")
+        );
+        assert_eq!(
+            path_of(r#"R  "a b.txt" -> plain.txt"#).as_deref(),
+            Some("plain.txt")
+        );
+    }
+
+    #[test]
+    fn porcelain_path_has_git_quoting_removed() {
+        assert_eq!(path_of(r#"?? "a b.txt""#).as_deref(), Some("a b.txt"));
+        assert_eq!(path_of(r#"?? "q\"t.txt""#).as_deref(), Some("q\"t.txt"));
+        assert_eq!(path_of(r#"?? "b\\s.txt""#).as_deref(), Some("b\\s.txt"));
+        assert_eq!(
+            path_of(r#"?? "tab\there.txt""#).as_deref(),
+            Some("tab\there.txt")
+        );
+        assert_eq!(
+            path_of(r#"?? "\a\b\f\n\r\v""#).as_deref(),
+            Some("\u{7}\u{8}\u{c}\n\r\u{b}")
+        );
+    }
+
+    #[test]
+    fn porcelain_path_decodes_octal_escapes_as_utf8_bytes() {
+        assert_eq!(path_of(r#"?? "\303\251.txt""#).as_deref(), Some("é.txt"));
+        assert_eq!(
+            path_of(r#"R  "\303\251.txt" -> "x -> z.txt""#).as_deref(),
+            Some("x -> z.txt")
+        );
+        // A lone 0xff byte is not valid UTF-8.
+        assert_eq!(path_of(r#"?? "\377.txt""#).as_deref(), Some("\u{fffd}.txt"));
+    }
+
+    #[test]
+    fn porcelain_path_with_an_arrow_in_its_name_is_not_split_unless_renamed() {
+        assert_eq!(path_of(r#"?? "x -> y.txt""#).as_deref(), Some("x -> y.txt"));
+        assert_eq!(path_of("?? x -> y.txt").as_deref(), Some("x -> y.txt"));
+    }
+
+    #[test]
+    fn porcelain_path_of_a_malformed_line_is_none() {
+        assert_eq!(path_of(""), None);
+        assert_eq!(path_of("M"), None);
+        assert_eq!(path_of("MMx"), None);
+        assert_eq!(path_of("M  "), None);
+        assert_eq!(path_of("R  only-one-path.rs"), None);
+        assert_eq!(path_of(r#"?? "unterminated"#), None);
+        assert_eq!(path_of(r#"?? "bad\q""#), None);
+        assert_eq!(path_of(r#"?? "bad\30""#), None);
+        assert_eq!(path_of(r#"?? "a"b"#), None);
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let o = git_c(dir, args).unwrap();
+        assert!(
+            o.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+    }
+
+    fn status_lines(dir: &Path) -> Vec<String> {
+        git_status_porcelain(dir)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[test]
+    fn paths_that_git_quotes_can_be_staged_renamed_and_ignored() {
+        let dir = scratch_dir("quoted-paths");
+        git(&dir, &["init", "-q", "-b", "main"]);
+        let names = ["a b.txt", "x -> y.txt", "é.txt"];
+        for name in names {
+            std::fs::write(dir.join(name), "one\n").unwrap();
+        }
+
+        let untracked = status_lines(&dir);
+        assert_eq!(untracked.len(), names.len(), "{untracked:?}");
+        let mut seen = Vec::new();
+        for i in 0..untracked.len() {
+            let rel = selected_porcelain_rel_path(&dir, i).unwrap();
+            git_add_path(&dir, &rel).unwrap();
+            seen.push(rel);
+        }
+        seen.sort();
+        assert_eq!(seen, names);
+        let staged = status_lines(&dir);
+        assert!(staged.iter().all(|l| l.starts_with("A  ")), "{staged:?}");
+
+        git(
+            &dir,
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "-m",
+                "first",
+            ],
+        );
+        git(&dir, &["mv", "a b.txt", "c -> d.txt"]);
+        let renamed = status_lines(&dir);
+        assert_eq!(renamed.len(), 1, "{renamed:?}");
+        assert!(renamed[0].starts_with("R  "), "{renamed:?}");
+        let rel = selected_porcelain_rel_path(&dir, 0).unwrap();
+        assert_eq!(rel, "c -> d.txt");
+        git_unstage_path(&dir, &rel).unwrap();
+        assert!(
+            status_lines(&dir).iter().any(|l| l.starts_with("?? ")),
+            "the new path should be untracked after it is unstaged"
+        );
+
+        let line = status_lines(&dir)
+            .iter()
+            .position(|l| l.starts_with("?? "))
+            .unwrap();
+        let rel = selected_porcelain_rel_path(&dir, line).unwrap();
+        append_gitignore_line(&dir, &rel).unwrap();
+        let after_ignore = status_lines(&dir);
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(
+            !after_ignore.iter().any(|l| l.contains("d.txt")),
+            "{after_ignore:?}"
+        );
+    }
+
+    #[test]
+    fn staged_index_column_marks_staged_lines_only() {
+        assert!(porcelain_line_has_staged_index("M  f"));
+        assert!(porcelain_line_has_staged_index("A  f"));
+        assert!(porcelain_line_has_staged_index("MM f"));
+        assert!(!porcelain_line_has_staged_index(" M f"));
+        assert!(!porcelain_line_has_staged_index("?? f"));
+        assert!(!porcelain_line_has_staged_index("!! f"));
+        assert!(!porcelain_line_has_staged_index(""));
+    }
+
+    #[test]
+    fn append_gitignore_line_creates_the_file() {
+        let dir = scratch_dir("ignore-new");
+        append_gitignore_line(&dir, "yarn.lock").unwrap();
+        let text = std::fs::read_to_string(dir.join(".gitignore")).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(text, "yarn.lock\n");
+    }
+
+    #[test]
+    fn append_gitignore_line_after_a_terminated_last_line() {
+        let dir = scratch_dir("ignore-terminated");
+        std::fs::write(dir.join(".gitignore"), "/target\n").unwrap();
+        append_gitignore_line(&dir, "  yarn.lock ").unwrap();
+        let text = std::fs::read_to_string(dir.join(".gitignore")).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(text, "/target\nyarn.lock\n");
+    }
+
+    #[test]
+    fn append_gitignore_line_after_an_unterminated_last_line() {
+        let dir = scratch_dir("ignore-unterminated");
+        std::fs::write(dir.join(".gitignore"), "/target").unwrap();
+        append_gitignore_line(&dir, "yarn.lock").unwrap();
+        let text = std::fs::read_to_string(dir.join(".gitignore")).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(text, "/target\nyarn.lock\n");
+    }
+
+    #[test]
+    fn append_gitignore_line_does_not_create_a_file_for_a_blank_line() {
+        let dir = scratch_dir("ignore-blank");
+        append_gitignore_line(&dir, "   ").unwrap();
+        let exists = dir.join(".gitignore").exists();
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(!exists);
+    }
+
+    fn branches(names: &[&str]) -> Vec<String> {
+        names.iter().map(|n| n.to_string()).collect()
+    }
+
+    #[test]
+    fn branch_filter_ignores_case_and_matches_substrings() {
+        assert!(branch_matches_filter("feature/Login", ""));
+        assert!(branch_matches_filter("feature/Login", "login"));
+        assert!(branch_matches_filter("feature/login", "LOGIN"));
+        assert!(!branch_matches_filter("feature/login", "logout"));
+    }
+
+    #[test]
+    fn filtered_branch_indices_point_into_the_original_list() {
+        let all = branches(&["dev", "Feature/a", "main", "feature/b"]);
+        assert_eq!(filtered_branch_indices(&all, "feature"), vec![1, 3]);
+        assert_eq!(filtered_branch_indices(&all, ""), vec![0, 1, 2, 3]);
+        assert!(filtered_branch_indices(&all, "zzz").is_empty());
+    }
+
+    #[test]
+    fn index_of_current_branch_is_none_when_detached_or_missing() {
+        let all = branches(&["dev", "main"]);
+        assert_eq!(index_of_current_branch("main", &all), Some(1));
+        assert_eq!(index_of_current_branch("gone", &all), None);
+        assert_eq!(index_of_current_branch("<detached-abc1234>", &all), None);
+    }
+
+    #[test]
+    fn filtered_selection_follows_head_within_the_filtered_list() {
+        let all = branches(&["dev", "feature/a", "feature/b", "main"]);
+        let mut state = ListState::default();
+
+        sync_filtered_selection_from_head("main", &all, "", &mut state);
+        assert_eq!(state.selected(), Some(3));
+
+        sync_filtered_selection_from_head("feature/b", &all, "feature", &mut state);
+        assert_eq!(state.selected(), Some(1));
+    }
+
+    #[test]
+    fn filtered_selection_falls_back_to_the_first_row_or_none() {
+        let all = branches(&["dev", "feature/a", "main"]);
+        let mut state = ListState::default();
+
+        sync_filtered_selection_from_head("main", &all, "feature", &mut state);
+        assert_eq!(state.selected(), Some(0));
+
+        sync_filtered_selection_from_head("<detached-abc1234>", &all, "", &mut state);
+        assert_eq!(state.selected(), Some(0));
+
+        sync_filtered_selection_from_head("main", &all, "zzz", &mut state);
+        assert_eq!(state.selected(), None);
+    }
+
+    #[test]
+    fn status_selection_wraps_at_both_ends() {
+        assert_eq!(status_selection_move_up(0, 3), 2);
+        assert_eq!(status_selection_move_up(2, 3), 1);
+        assert_eq!(status_selection_move_down(2, 3), 0);
+        assert_eq!(status_selection_move_down(0, 3), 1);
+    }
+
+    #[test]
+    fn status_selection_of_an_empty_list_is_zero() {
+        assert_eq!(status_selection_move_up(5, 0), 0);
+        assert_eq!(status_selection_move_down(5, 0), 0);
+    }
+
+    #[test]
+    fn status_scroll_keeps_the_selection_visible() {
+        let mut scroll = 0;
+        ensure_status_scroll_visible(&mut scroll, 7, 5, 20);
+        assert_eq!(scroll, 3);
+
+        ensure_status_scroll_visible(&mut scroll, 1, 5, 20);
+        assert_eq!(scroll, 1);
+
+        ensure_status_scroll_visible(&mut scroll, 3, 5, 20);
+        assert_eq!(scroll, 1);
+    }
+
+    #[test]
+    fn status_scroll_is_clamped_to_the_last_full_viewport() {
+        let mut scroll = 18;
+        ensure_status_scroll_visible(&mut scroll, 19, 5, 20);
+        assert_eq!(scroll, 15);
+
+        let mut scroll = 4;
+        ensure_status_scroll_visible(&mut scroll, 1, 5, 3);
+        assert_eq!(scroll, 0);
+
+        let mut scroll = 4;
+        ensure_status_scroll_visible(&mut scroll, 0, 5, 0);
+        assert_eq!(scroll, 0);
+
+        let mut scroll = 4;
+        ensure_status_scroll_visible(&mut scroll, 0, 0, 20);
+        assert_eq!(scroll, 0);
+    }
 }
