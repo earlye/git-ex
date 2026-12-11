@@ -14,7 +14,9 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::prelude::*;
 use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph};
 
-use crate::git::{branch_display, git_c, git_cmd_status, is_dirty, is_git_repo};
+use crate::git::{
+    branch_display, current_branch, git_c, git_cmd_status, is_dirty, is_git_repo, repo_toplevel,
+};
 use crate::tui::truncate_to_width;
 
 #[derive(clap::Args)]
@@ -74,7 +76,7 @@ enum AppMode {
         repo_idx: usize,
         rel_path: String,
     },
-    /// Confirm `git commit` when the current branch is `main`.
+    /// Confirm `git commit` when the current branch is `main` or could not be determined.
     ConfirmCommitMain {
         repo_idx: usize,
     },
@@ -126,6 +128,9 @@ pub fn run(args: Args) -> io::Result<()> {
         )));
     }
 
+    // The UI works from the top of the working tree, because `git status --porcelain` prints
+    // paths relative to it. The repo name on screen is the name of that directory.
+    let path = repo_toplevel(&path)?;
     let name = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -137,8 +142,7 @@ pub fn run(args: Args) -> io::Result<()> {
     // Refuse to start on a terminal too narrow to draw.
     let min_content = tw.saturating_sub(2).saturating_sub(1);
     if min_content < 1 {
-        eprintln!("Terminal isn't wide enough to display.");
-        return Ok(());
+        return Err(io::Error::other("Terminal isn't wide enough to display."));
     }
 
     let rows = vec![row];
@@ -364,15 +368,18 @@ fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App)
                                     alt_status_handled = true;
                                 }
                                 KeyCode::Char('i') if !shift => {
-                                    if let Some(rel) =
-                                        rows.get(*repo_idx).and_then(|r| r.path()).and_then(|p| {
+                                    if let Some(pattern) = rows
+                                        .get(*repo_idx)
+                                        .and_then(|r| r.path())
+                                        .and_then(|p| {
                                             selected_porcelain_rel_path(p, *status_selected_line)
                                         })
+                                        .and_then(|rel| gitignore_pattern_for_path(&rel))
                                     {
-                                        let cc = rel.chars().count();
+                                        let cc = pattern.chars().count();
                                         *pending_mode = Some(AppMode::GitignoreEdit {
                                             repo_idx: *repo_idx,
-                                            buffer: rel,
+                                            buffer: pattern,
                                             cursor_char: cc,
                                             suppress_macos_option_i_ghost: true,
                                         });
@@ -411,12 +418,12 @@ fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App)
                                                     });
                                             }
                                             Ok(true) => {
-                                                let on_main =
+                                                let confirm =
                                                     rows.get(*repo_idx).is_some_and(|r| {
                                                         let Row::Git { branch_label, .. } = r;
-                                                        branch_label == "main"
+                                                        commit_needs_confirmation(branch_label)
                                                     });
-                                                if on_main {
+                                                if confirm {
                                                     *pending_mode =
                                                         Some(AppMode::ConfirmCommitMain {
                                                             repo_idx: *repo_idx,
@@ -834,10 +841,19 @@ impl Row {
     }
 }
 
+/// The branch label of a repository whose branch lookup failed.
+const BRANCH_LABEL_ERROR: &str = "<error>";
+
+/// True when a commit must be confirmed first: the current branch is `main`, or the branch
+/// lookup failed, in which case the branch may be `main`.
+fn commit_needs_confirmation(branch_label: &str) -> bool {
+    branch_label == "main" || branch_label == BRANCH_LABEL_ERROR
+}
+
 fn probe_repo(name: String, path: PathBuf) -> Row {
     let branch_label = match branch_display(&path) {
         Ok(s) => s,
-        Err(_) => "<error>".to_string(),
+        Err(_) => BRANCH_LABEL_ERROR.to_string(),
     };
     let dirty = is_dirty(&path).unwrap_or(false);
     Row::Git {
@@ -855,7 +871,7 @@ fn refresh_git_row(row: &Row) -> io::Result<Row> {
         branch_label: _,
         dirty: _,
     } = row;
-    let branch_label = branch_display(path).unwrap_or_else(|_| "<error>".to_string());
+    let branch_label = branch_display(path).unwrap_or_else(|_| BRANCH_LABEL_ERROR.to_string());
     let dirty = is_dirty(path).unwrap_or(false);
     Ok(Row::Git {
         name: name.clone(),
@@ -875,7 +891,8 @@ fn git_status_porcelain(path: &Path) -> io::Result<String> {
 }
 
 /// True when the index column (first porcelain character) shows a staged change.
-/// Workspace-only changes (` M`), untracked (`??`), and ignored (`!!`) lines use false.
+/// Returns false for working-tree-only changes (` M`), untracked lines (`??`), and ignored
+/// lines (`!!`).
 fn porcelain_line_has_staged_index(line: &str) -> bool {
     !matches!(line.chars().next(), None | Some(' ' | '?' | '!'))
 }
@@ -884,8 +901,7 @@ fn porcelain_line_has_staged_index(line: &str) -> bool {
 /// `\"`, `\\`, `\a \b \f \n \r \t \v`, and three-digit octal escapes that each stand for one byte.
 ///
 /// `s` must start with the opening quote. Returns the path and the text after the closing
-/// quote, or `None` when the quoting is malformed. Bytes that are not valid UTF-8 are replaced
-/// with U+FFFD.
+/// quote, or `None` when the quoting is malformed or the decoded bytes are not valid UTF-8.
 fn unquote_git_path(s: &str) -> Option<(String, &str)> {
     let rest = s.strip_prefix('"')?;
     let bytes = rest.as_bytes();
@@ -894,7 +910,7 @@ fn unquote_git_path(s: &str) -> Option<(String, &str)> {
     while i < bytes.len() {
         match bytes[i] {
             b'"' => {
-                let path = String::from_utf8_lossy(&out).into_owned();
+                let path = String::from_utf8(out).ok()?;
                 return Some((path, &rest[i + 1..]));
             }
             b'\\' => {
@@ -933,6 +949,9 @@ fn unquote_git_path(s: &str) -> Option<(String, &str)> {
 /// The path from a v1 `git status --porcelain` line: two status characters, a space, then
 /// either `PATH` or, for a rename or copy, `ORIG -> PATH`. Returns `PATH` with git's quoting
 /// removed, so the result can be passed to git as a path.
+///
+/// Returns `None` for a line that does not have this form, and for a path that is not valid
+/// UTF-8, because a `String` cannot hold the bytes that git would need.
 fn parse_porcelain_path(line: &str) -> Option<String> {
     let mut chars = line.chars();
     let x = chars.next()?;
@@ -991,9 +1010,48 @@ fn gitignore_macos_option_ghost_char(c: char) -> bool {
     )
 }
 
+/// Writes `path` as a gitignore pattern in which every character of the path stands for
+/// itself.
+///
+/// A backslash goes before each `\`, `*`, `?`, and `[`, before a leading `#` or `!`, and before
+/// leading and trailing whitespace, which [`trim_gitignore_pattern`] and git would otherwise
+/// remove. Returns `None` for a path that contains a newline, because a pattern cannot span
+/// lines.
+fn gitignore_pattern_for_path(path: &str) -> Option<String> {
+    if path.contains('\n') {
+        return None;
+    }
+    let leading = path.len() - path.trim_start().len();
+    let trailing = path.trim_end().len();
+    let mut out = String::with_capacity(path.len() + 2);
+    for (i, c) in path.char_indices() {
+        let at_edge = i < leading || i >= trailing;
+        let needs_escape = matches!(c, '\\' | '*' | '?' | '[')
+            || (i == 0 && matches!(c, '#' | '!'))
+            || (at_edge && c.is_whitespace());
+        if needs_escape {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    Some(out)
+}
+
+/// Removes leading and trailing whitespace from a gitignore pattern, keeping a trailing
+/// whitespace character that a backslash escapes.
+fn trim_gitignore_pattern(s: &str) -> &str {
+    let s = s.trim_start();
+    let trimmed = s.trim_end();
+    let backslashes = trimmed.chars().rev().take_while(|&c| c == '\\').count();
+    match s[trimmed.len()..].chars().next() {
+        Some(escaped) if backslashes % 2 == 1 => &s[..trimmed.len() + escaped.len_utf8()],
+        _ => trimmed,
+    }
+}
+
 /// Strip trailing stray symbols so a bad paste/queue cannot write `yarn.lockˆ` into `.gitignore`.
 fn trim_gitignore_trailing_ghosts(s: &str) -> &str {
-    let s = s.trim();
+    let s = trim_gitignore_pattern(s);
     let mut t = s;
     loop {
         let Some(last) = t.chars().next_back() else {
@@ -1009,9 +1067,9 @@ fn trim_gitignore_trailing_ghosts(s: &str) -> &str {
 }
 
 /// Appends `line` to the repository's `.gitignore` as a line of its own, creating the file if
-/// it does not exist. A blank `line` does nothing.
+/// it does not exist. Does nothing when `line` is blank.
 fn append_gitignore_line(repo_root: &Path, line: &str) -> io::Result<()> {
-    let t = line.trim();
+    let t = trim_gitignore_pattern(line);
     if t.is_empty() {
         return Ok(());
     }
@@ -1081,7 +1139,8 @@ fn index_of_current_branch(branch_label: &str, branches: &[String]) -> Option<us
     branches.iter().position(|b| b == branch_label)
 }
 
-/// `* ` marks HEAD; two spaces keep branch names aligned with the highlight column.
+/// `* ` marks the current branch; other rows get two spaces so that all names start in the
+/// same column.
 fn format_branch_list_line(branch_name: &str, branch_label: &str, content_width: u16) -> String {
     let is_head = !branch_label.starts_with("<detached") && branch_name == branch_label;
     let prefix = if is_head { "* " } else { "  " };
@@ -1222,16 +1281,7 @@ fn comment_diff_lines(diff: &str) -> String {
 /// Builds the initial `git commit -e -m` text: help block, `# <branch>`, then the commented
 /// staged diff. The branch line is `# HEAD` on a detached HEAD.
 fn build_commit_initial_message(repo: &Path) -> io::Result<String> {
-    let branch_o = git_c(repo, &["symbolic-ref", "--short", "-q", "HEAD"])?;
-    let branch = match branch_o.status.code() {
-        Some(0) => String::from_utf8_lossy(&branch_o.stdout).trim().to_string(),
-        // `symbolic-ref -q` exits 1 when HEAD is detached.
-        Some(1) => "HEAD".to_string(),
-        _ => return Err(io::Error::other("git symbolic-ref HEAD failed")),
-    };
-    if branch.is_empty() {
-        return Err(io::Error::other("empty branch ref"));
-    }
+    let branch = current_branch(repo)?.unwrap_or_else(|| "HEAD".to_string());
 
     let diff_o = git_c(repo, &["--no-pager", "diff", "--cached"])?;
     if !diff_o.status.success() {
@@ -1243,7 +1293,8 @@ fn build_commit_initial_message(repo: &Path) -> io::Result<String> {
     Ok(format!("{COMMIT_EDITOR_HELP}# {branch}\n{diff_commented}"))
 }
 
-/// `git commit -c commit.status=false -e -m <msg>` with `<msg>` from [`build_commit_initial_message`].
+/// Runs `git -c commit.status=false commit -e -m <msg>` with `<msg>` from
+/// [`build_commit_initial_message`].
 fn git_commit_with_message_editor(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     repo: &Path,
@@ -1611,8 +1662,9 @@ fn draw_confirm_file_reset(
         })
         .unwrap_or("?");
     let text = format!(
-        "Discard working-tree changes to this file (git restore --source=HEAD)?\n\
-         Staged changes to the file are kept.\n\nRepo: {}\nFile: {}\n\nEnter = confirm   Esc = cancel",
+        "Set this file on disk to its HEAD content (git restore --source=HEAD)?\n\
+         A file that is not in HEAD is deleted from disk. Staged changes stay in the index only.\n\n\
+         Repo: {}\nFile: {}\n\nEnter = confirm   Esc = cancel",
         name, rel_path
     );
     let block = Block::default()
@@ -1624,20 +1676,27 @@ fn draw_confirm_file_reset(
 }
 
 fn draw_confirm_commit_main(frame: &mut Frame<'_>, area: Rect, rows: &[Row], repo_idx: usize) {
-    let name = rows
+    let (name, branch_label) = rows
         .get(repo_idx)
         .map(|r| {
-            let Row::Git { name, .. } = r;
-            name.as_str()
+            let Row::Git {
+                name, branch_label, ..
+            } = r;
+            (name.as_str(), branch_label.as_str())
         })
-        .unwrap_or("?");
+        .unwrap_or(("?", "main"));
+    let question = if branch_label == BRANCH_LABEL_ERROR {
+        "The current branch could not be determined, so it may be main. Commit anyway?"
+    } else {
+        "You are on branch main. Commit directly to main?"
+    };
     let text = format!(
-        "You are on branch main. Commit directly to main?\n\n\
+        "{}\n\n\
          The editor opens with the staged diff as comments. Write your message\n\
          above it; a message with only comments aborts the commit.\n\n\
          Repo: {}\n\n\
          Enter = continue   Esc = cancel",
-        name
+        question, name
     );
     let block = Block::default()
         .borders(Borders::ALL)
@@ -1707,7 +1766,7 @@ fn draw_gitignore_edit(
         .title(format!("add to .gitignore ({})", name));
     let tw = block.inner(area).width.max(1);
     let body = format!(
-        "Edit pattern (▏ = caret). Example: narrow a path to *.log\n\n{}",
+        "Edit pattern (▏ = caret). Example: replace a path with *.log to ignore every .log file\n\n{}",
         truncate_lines(&gitignore_buffer_display(buffer, cursor_char), tw)
     );
     let p = Paragraph::new(truncate_lines(&body, tw)).block(block);
@@ -1756,7 +1815,7 @@ fn draw_status_help(frame: &mut Frame<'_>, area: Rect, rows: &[Row], repo_idx: u
          Alt+Shift+r  reset whole repo: reset --hard && clean -fd (confirm)\n\
          Alt+a     git add (stage) selected path\n\
          Alt+u     unstage (restore --staged)\n\
-         Alt+d     git --no-pager diff | less (file)\n\
+         Alt+d     git diff HEAD for the selected file, shown in less\n\
          Alt+i     add pattern to .gitignore\n\
          Alt+s     git stash push\n\
          Alt+p     git stash pop\n\
@@ -1773,18 +1832,7 @@ fn draw_status_help(frame: &mut Frame<'_>, area: Rect, rows: &[Row], repo_idx: u
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Creates an empty directory for one test and returns its path.
-    fn scratch_dir(label: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "git-ex-repo-{label}-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        std::fs::remove_dir_all(&dir).ok();
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
+    use crate::git::test_support::{ScratchDir, git, init_repo};
 
     fn path_of(line: &str) -> Option<String> {
         parse_porcelain_path(line)
@@ -1838,8 +1886,15 @@ mod tests {
             path_of(r#"R  "\303\251.txt" -> "x -> z.txt""#).as_deref(),
             Some("x -> z.txt")
         );
-        // A lone 0xff byte is not valid UTF-8.
-        assert_eq!(path_of(r#"?? "\377.txt""#).as_deref(), Some("\u{fffd}.txt"));
+    }
+
+    #[test]
+    fn porcelain_path_that_is_not_valid_utf8_is_none() {
+        // 0xff never appears in UTF-8, and 0xe9 is `é` in Latin-1 but starts an unfinished
+        // sequence in UTF-8.
+        assert_eq!(path_of(r#"?? "\377.txt""#), None);
+        assert_eq!(path_of(r#"?? "\351.txt""#), None);
+        assert_eq!(path_of(r#"R  old.txt -> "\351.txt""#), None);
     }
 
     #[test]
@@ -1861,15 +1916,6 @@ mod tests {
         assert_eq!(path_of(r#"?? "a"b"#), None);
     }
 
-    fn git(dir: &Path, args: &[&str]) {
-        let o = git_c(dir, args).unwrap();
-        assert!(
-            o.status.success(),
-            "git {args:?} failed: {}",
-            String::from_utf8_lossy(&o.stderr)
-        );
-    }
-
     fn status_lines(dir: &Path) -> Vec<String> {
         git_status_porcelain(dir)
             .unwrap()
@@ -1878,67 +1924,223 @@ mod tests {
             .collect()
     }
 
+    /// The paths in the index, sorted.
+    fn index_paths(dir: &Path) -> Vec<String> {
+        let mut paths: Vec<String> = git(dir, &["ls-files", "--cached", "-z"])
+            .split('\0')
+            .filter(|p| !p.is_empty())
+            .map(str::to_string)
+            .collect();
+        paths.sort();
+        paths
+    }
+
+    /// The path of every status line, sorted.
+    fn status_paths(dir: &Path) -> Vec<String> {
+        let mut paths: Vec<String> = (0..status_lines(dir).len())
+            .map(|i| selected_porcelain_rel_path(dir, i).unwrap())
+            .collect();
+        paths.sort();
+        paths
+    }
+
+    fn sorted(names: &[&str]) -> Vec<String> {
+        let mut names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+        names.sort();
+        names
+    }
+
+    fn is_ignored(dir: &Path, name: &str) -> bool {
+        let o = git_c(dir, &["check-ignore", "-q", "--", name]).unwrap();
+        match o.status.code() {
+            Some(0) => true,
+            Some(1) => false,
+            _ => panic!(
+                "git check-ignore {name:?} failed: {}",
+                String::from_utf8_lossy(&o.stderr)
+            ),
+        }
+    }
+
+    // The tests below stage files with `git add -A` before they read the status, so that every
+    // file has a status line whatever value of `status.showUntrackedFiles` is in effect.
+
     #[test]
-    fn paths_that_git_quotes_can_be_staged_renamed_and_ignored() {
-        let dir = scratch_dir("quoted-paths");
-        git(&dir, &["init", "-q", "-b", "main"]);
+    fn paths_that_git_quotes_can_be_staged_unstaged_and_renamed() {
+        let repo = init_repo("quoted-paths");
+        let dir = repo.path();
+        git(dir, &["commit", "-q", "--allow-empty", "-m", "first"]);
         let names = ["a b.txt", "x -> y.txt", "é.txt"];
         for name in names {
             std::fs::write(dir.join(name), "one\n").unwrap();
         }
+        git(dir, &["add", "-A"]);
 
-        let untracked = status_lines(&dir);
-        assert_eq!(untracked.len(), names.len(), "{untracked:?}");
-        let mut seen = Vec::new();
-        for i in 0..untracked.len() {
-            let rel = selected_porcelain_rel_path(&dir, i).unwrap();
-            git_add_path(&dir, &rel).unwrap();
-            seen.push(rel);
-        }
-        seen.sort();
-        assert_eq!(seen, names);
-        let staged = status_lines(&dir);
+        let staged = status_lines(dir);
         assert!(staged.iter().all(|l| l.starts_with("A  ")), "{staged:?}");
+        let paths = status_paths(dir);
+        assert_eq!(paths, sorted(&names));
 
-        git(
-            &dir,
-            &[
-                "-c",
-                "user.name=test",
-                "-c",
-                "user.email=test@example.com",
-                "-c",
-                "commit.gpgsign=false",
-                "commit",
-                "-q",
-                "-m",
-                "first",
-            ],
-        );
-        git(&dir, &["mv", "a b.txt", "c -> d.txt"]);
-        let renamed = status_lines(&dir);
-        assert_eq!(renamed.len(), 1, "{renamed:?}");
-        assert!(renamed[0].starts_with("R  "), "{renamed:?}");
-        let rel = selected_porcelain_rel_path(&dir, 0).unwrap();
-        assert_eq!(rel, "c -> d.txt");
-        git_unstage_path(&dir, &rel).unwrap();
-        assert!(
-            status_lines(&dir).iter().any(|l| l.starts_with("?? ")),
-            "the new path should be untracked after it is unstaged"
-        );
+        for rel in &paths {
+            git_unstage_path(dir, rel).unwrap();
+        }
+        assert_eq!(index_paths(dir), Vec::<String>::new());
+        for rel in &paths {
+            git_add_path(dir, rel).unwrap();
+        }
+        assert_eq!(index_paths(dir), sorted(&names));
 
-        let line = status_lines(&dir)
-            .iter()
-            .position(|l| l.starts_with("?? "))
-            .unwrap();
-        let rel = selected_porcelain_rel_path(&dir, line).unwrap();
-        append_gitignore_line(&dir, &rel).unwrap();
-        let after_ignore = status_lines(&dir);
-        std::fs::remove_dir_all(&dir).ok();
-        assert!(
-            !after_ignore.iter().any(|l| l.contains("d.txt")),
-            "{after_ignore:?}"
+        git(dir, &["commit", "-q", "-m", "second"]);
+        git(dir, &["mv", "a b.txt", "c -> d.txt"]);
+        let renamed = status_lines(dir);
+        // Configuration from the environment can turn rename detection off. The new path then
+        // has an `A  ` line of its own.
+        let renames = git(dir, &["config", "--type=bool", "status.renames"]);
+        if renames.trim() == "true" {
+            assert_eq!(renamed.len(), 1, "{renamed:?}");
+            assert!(renamed[0].starts_with("R  "), "{renamed:?}");
+        }
+        let line = (0..renamed.len())
+            .find(|&i| selected_porcelain_rel_path(dir, i).as_deref() == Some("c -> d.txt"))
+            .unwrap_or_else(|| panic!("no line for the new path in {renamed:?}"));
+        let rel = selected_porcelain_rel_path(dir, line).unwrap();
+        git_unstage_path(dir, &rel).unwrap();
+        assert_eq!(index_paths(dir), sorted(&["x -> y.txt", "é.txt"]));
+        assert!(dir.join("c -> d.txt").exists());
+    }
+
+    #[test]
+    fn a_file_in_a_subdirectory_is_staged_from_the_top_level() {
+        let repo = init_repo("subdirectory");
+        let sub = repo.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("a.txt"), "one\n").unwrap();
+        git(repo.path(), &["add", "-A"]);
+        git(repo.path(), &["commit", "-q", "-m", "first"]);
+        std::fs::write(sub.join("a.txt"), "two\n").unwrap();
+
+        let top = repo_toplevel(&sub).unwrap();
+        assert_eq!(top, std::fs::canonicalize(repo.path()).unwrap());
+        assert_eq!(status_lines(&top), [" M sub/a.txt"]);
+        let rel = selected_porcelain_rel_path(&top, 0).unwrap();
+        assert_eq!(rel, "sub/a.txt");
+        // Git resolves the path against the directory it runs in, so the path that status
+        // printed does not name the file from inside `sub`.
+        assert!(git_add_path(&sub, &rel).is_err());
+        git_add_path(&top, &rel).unwrap();
+        assert_eq!(status_lines(&top), ["M  sub/a.txt"]);
+    }
+
+    #[test]
+    fn the_pattern_written_for_a_path_ignores_that_path_and_no_other() {
+        let repo = init_repo("ignore-patterns");
+        let dir = repo.path();
+        git(dir, &["commit", "-q", "--allow-empty", "-m", "first"]);
+        let names = [
+            "c -> d.txt",
+            "a[1].txt",
+            "#x.txt",
+            "!y.txt",
+            "b\\s.txt",
+            "star*.txt",
+            "q?.txt",
+            "trail ",
+            " lead",
+        ];
+        for name in names {
+            std::fs::write(dir.join(name), "one\n").unwrap();
+        }
+        git(dir, &["add", "-A"]);
+        let paths = status_paths(dir);
+        assert_eq!(paths, sorted(&names));
+        git(dir, &["reset", "-q"]);
+
+        for rel in &paths {
+            let pattern = gitignore_pattern_for_path(rel).unwrap();
+            append_gitignore_line(dir, &pattern).unwrap();
+        }
+        for name in names {
+            assert!(is_ignored(dir, name), "{name:?} is not ignored");
+        }
+        // Each of these matches one of the names when the name is read as a pattern.
+        for other in [
+            "a1.txt",
+            "bs.txt",
+            "starry.txt",
+            "qz.txt",
+            "trail",
+            "lead",
+            "x.txt",
+        ] {
+            assert!(!is_ignored(dir, other), "{other:?} is ignored");
+        }
+    }
+
+    #[test]
+    fn gitignore_pattern_escapes_the_characters_that_have_a_meaning_in_a_pattern() {
+        let pattern = |path: &str| gitignore_pattern_for_path(path).unwrap();
+        assert_eq!(pattern("src/a.rs"), "src/a.rs");
+        assert_eq!(pattern("dir/"), "dir/");
+        assert_eq!(pattern("a[1].txt"), "a\\[1].txt");
+        assert_eq!(pattern("a*b?c"), "a\\*b\\?c");
+        assert_eq!(pattern("b\\s.txt"), "b\\\\s.txt");
+        assert_eq!(pattern("#x.txt"), "\\#x.txt");
+        assert_eq!(pattern("!x.txt"), "\\!x.txt");
+        assert_eq!(pattern("a#b!c"), "a#b!c");
+        assert_eq!(pattern("dir/#x"), "dir/#x");
+    }
+
+    #[test]
+    fn gitignore_pattern_escapes_leading_and_trailing_whitespace() {
+        let pattern = |path: &str| gitignore_pattern_for_path(path).unwrap();
+        assert_eq!(pattern("a b"), "a b");
+        assert_eq!(pattern("x  "), "x\\ \\ ");
+        assert_eq!(pattern(" x"), "\\ x");
+        assert_eq!(pattern("x\t"), "x\\\t");
+        assert_eq!(pattern(" #x"), "\\ #x");
+        assert_eq!(pattern("x\\ "), "x\\\\\\ ");
+    }
+
+    #[test]
+    fn gitignore_pattern_of_a_path_with_a_newline_is_none() {
+        assert_eq!(gitignore_pattern_for_path("a\nb.txt"), None);
+    }
+
+    #[test]
+    fn trimming_a_gitignore_pattern_keeps_an_escaped_trailing_space() {
+        assert_eq!(trim_gitignore_pattern("  yarn.lock  "), "yarn.lock");
+        assert_eq!(trim_gitignore_pattern("x\\ "), "x\\ ");
+        assert_eq!(trim_gitignore_pattern("x\\ \\   "), "x\\ \\ ");
+        // The two backslashes are an escaped backslash, so the space is not escaped.
+        assert_eq!(trim_gitignore_pattern("x\\\\ "), "x\\\\");
+        assert_eq!(trim_gitignore_pattern("x\\"), "x\\");
+        assert_eq!(trim_gitignore_pattern("   "), "");
+    }
+
+    #[test]
+    fn trailing_stray_characters_are_removed_from_a_gitignore_pattern() {
+        assert_eq!(
+            trim_gitignore_trailing_ghosts("yarn.lock\u{02c6}"),
+            "yarn.lock"
         );
+        assert_eq!(
+            trim_gitignore_trailing_ghosts("  yarn.lock\u{02c6}\u{00a8}^\u{00b4}  "),
+            "yarn.lock"
+        );
+        assert_eq!(trim_gitignore_trailing_ghosts("\u{02c6}\u{02dc}`"), "");
+        assert_eq!(
+            trim_gitignore_trailing_ghosts("yarn\u{02c6}.lock"),
+            "yarn\u{02c6}.lock"
+        );
+        assert_eq!(trim_gitignore_trailing_ghosts("x\\ "), "x\\ ");
+    }
+
+    #[test]
+    fn a_commit_is_confirmed_on_main_and_when_the_branch_is_unknown() {
+        assert!(commit_needs_confirmation("main"));
+        assert!(commit_needs_confirmation(BRANCH_LABEL_ERROR));
+        assert!(!commit_needs_confirmation("feature/main"));
+        assert!(!commit_needs_confirmation("<detached-abc1234>"));
     }
 
     #[test]
@@ -1952,42 +2154,45 @@ mod tests {
         assert!(!porcelain_line_has_staged_index(""));
     }
 
+    fn gitignore_text(dir: &ScratchDir) -> String {
+        std::fs::read_to_string(dir.path().join(".gitignore")).unwrap()
+    }
+
     #[test]
     fn append_gitignore_line_creates_the_file() {
-        let dir = scratch_dir("ignore-new");
-        append_gitignore_line(&dir, "yarn.lock").unwrap();
-        let text = std::fs::read_to_string(dir.join(".gitignore")).unwrap();
-        std::fs::remove_dir_all(&dir).ok();
-        assert_eq!(text, "yarn.lock\n");
+        let dir = ScratchDir::new("ignore-new");
+        append_gitignore_line(dir.path(), "yarn.lock").unwrap();
+        assert_eq!(gitignore_text(&dir), "yarn.lock\n");
     }
 
     #[test]
     fn append_gitignore_line_after_a_terminated_last_line() {
-        let dir = scratch_dir("ignore-terminated");
-        std::fs::write(dir.join(".gitignore"), "/target\n").unwrap();
-        append_gitignore_line(&dir, "  yarn.lock ").unwrap();
-        let text = std::fs::read_to_string(dir.join(".gitignore")).unwrap();
-        std::fs::remove_dir_all(&dir).ok();
-        assert_eq!(text, "/target\nyarn.lock\n");
+        let dir = ScratchDir::new("ignore-terminated");
+        std::fs::write(dir.path().join(".gitignore"), "/target\n").unwrap();
+        append_gitignore_line(dir.path(), "  yarn.lock ").unwrap();
+        assert_eq!(gitignore_text(&dir), "/target\nyarn.lock\n");
     }
 
     #[test]
     fn append_gitignore_line_after_an_unterminated_last_line() {
-        let dir = scratch_dir("ignore-unterminated");
-        std::fs::write(dir.join(".gitignore"), "/target").unwrap();
-        append_gitignore_line(&dir, "yarn.lock").unwrap();
-        let text = std::fs::read_to_string(dir.join(".gitignore")).unwrap();
-        std::fs::remove_dir_all(&dir).ok();
-        assert_eq!(text, "/target\nyarn.lock\n");
+        let dir = ScratchDir::new("ignore-unterminated");
+        std::fs::write(dir.path().join(".gitignore"), "/target").unwrap();
+        append_gitignore_line(dir.path(), "yarn.lock").unwrap();
+        assert_eq!(gitignore_text(&dir), "/target\nyarn.lock\n");
+    }
+
+    #[test]
+    fn append_gitignore_line_keeps_an_escaped_trailing_space() {
+        let dir = ScratchDir::new("ignore-trailing-space");
+        append_gitignore_line(dir.path(), "name\\ ").unwrap();
+        assert_eq!(gitignore_text(&dir), "name\\ \n");
     }
 
     #[test]
     fn append_gitignore_line_does_not_create_a_file_for_a_blank_line() {
-        let dir = scratch_dir("ignore-blank");
-        append_gitignore_line(&dir, "   ").unwrap();
-        let exists = dir.join(".gitignore").exists();
-        std::fs::remove_dir_all(&dir).ok();
-        assert!(!exists);
+        let dir = ScratchDir::new("ignore-blank");
+        append_gitignore_line(dir.path(), "   ").unwrap();
+        assert!(!dir.path().join(".gitignore").exists());
     }
 
     fn branches(names: &[&str]) -> Vec<String> {

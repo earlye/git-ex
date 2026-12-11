@@ -65,8 +65,7 @@ pub fn run() -> io::Result<()> {
     // inner list width ≈ tw − border; content column ≈ inner − 1 for `>` highlight prefix
     let min_content = tw.saturating_sub(2).saturating_sub(1);
     if min_content < 1 {
-        eprintln!("Terminal isn't wide enough to display.");
-        return Ok(());
+        return Err(io::Error::other("Terminal isn't wide enough to display."));
     }
 
     let (tx, rx) = mpsc::channel::<(usize, Row)>();
@@ -305,7 +304,7 @@ fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App)
                                 Row::Scanning { .. } | Row::NotGit { .. } => {}
                                 Row::Git { path, .. } => {
                                     let path = path.clone();
-                                    let _ = suspend_tui_run_repo(terminal, &path);
+                                    suspend_tui_run_repo(terminal, &path)?;
                                     if let Some(r) = rows.get_mut(i)
                                         && let Ok(new_row) = refresh_git_row(r)
                                     {
@@ -379,6 +378,10 @@ fn refresh_git_row(row: &Row) -> io::Result<Row> {
 
 /// Runs `git-ex repo <repo_path>` as a child process (this same executable), with the
 /// parent TUI suspended while the child owns the terminal.
+///
+/// Returns an error when the child cannot be started or the parent TUI cannot be restored.
+/// When both fail, the error is the one from starting the child. The exit status of a child
+/// that did run is not checked.
 fn suspend_tui_run_repo(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     repo_path: &Path,
@@ -386,11 +389,21 @@ fn suspend_tui_run_repo(
     let exe = std::env::current_exe()?;
     execute!(stdout(), LeaveAlternateScreen)?;
     disable_raw_mode()?;
-    let status = Command::new(exe).arg("repo").arg(repo_path).status();
+    let child = Command::new(&exe).arg("repo").arg(repo_path).status();
+    let restored = restore_tui(terminal);
+    child.map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("failed to run {} repo: {e}", exe.display()),
+        )
+    })?;
+    restored
+}
+
+fn restore_tui(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::Result<()> {
     enable_raw_mode()?;
     execute!(stdout(), EnterAlternateScreen)?;
-    terminal.clear()?;
-    status.map(|_| ())
+    terminal.clear()
 }
 
 fn draw(frame: &mut Frame<'_>, area: Rect, app: &mut App) {

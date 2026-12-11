@@ -25,7 +25,8 @@ enum TopCommand {
     },
     /// Interactively select a GPG signing key for git commits
     SigningKey(signing_key::Args),
-    /// Interactive overview of the git repos directly under the current directory
+    /// List the directories directly under the current directory, with the
+    /// branch and dirty state of each git repo
     Repos,
     /// Interactive branch and status for a single git repository
     Repo(repo::Args),

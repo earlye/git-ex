@@ -64,9 +64,8 @@ fn parse_gpg_keys(stdout: &str) -> Vec<GpgKey> {
             && let Some(key_id) = current_key_id.take()
         {
             let uid = line
-                .split(']')
-                .nth(1)
-                .map(|s| s.trim().to_string())
+                .split_once(']')
+                .map(|(_, rest)| rest.trim().to_string())
                 .unwrap_or_default();
             keys.push(GpgKey { key_id, uid });
         }
@@ -99,7 +98,10 @@ fn set_signing_key(key_id: &str, global: bool) -> io::Result<()> {
     }
     cmd.args(["user.signingkey", key_id]);
 
-    let output = cmd.stdin(Stdio::null()).output()?;
+    let output = cmd
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| io::Error::new(e.kind(), format!("failed to run git: {e}")))?;
     if !output.status.success() {
         return Err(io::Error::other(format!(
             "git config user.signingkey failed: {}",
@@ -110,15 +112,12 @@ fn set_signing_key(key_id: &str, global: bool) -> io::Result<()> {
 }
 
 pub fn run(args: Args) -> io::Result<()> {
-    let global = args.global;
-
     let keys = get_gpg_keys()?;
     if keys.is_empty() {
-        eprintln!("No GPG secret keys found.");
-        return Ok(());
+        return Err(io::Error::other("No GPG secret keys found."));
     }
 
-    let current_key = get_current_signing_key(global);
+    let current_key = get_current_signing_key(args.global);
 
     let initial_index = current_key
         .as_ref()
@@ -143,10 +142,10 @@ pub fn run(args: Args) -> io::Result<()> {
     match result {
         Ok(Some(selected_index)) => {
             let selected_key = &keys[selected_index];
-            set_signing_key(&selected_key.key_id, global)?;
+            set_signing_key(&selected_key.key_id, args.global)?;
             println!(
                 "Set {} user.signingkey to {}",
-                if global { "global" } else { "local" },
+                if args.global { "global" } else { "local" },
                 selected_key.key_id
             );
         }
@@ -272,6 +271,41 @@ uid                 [ultimate] Ada Example <ada@example.com>
         assert_eq!(
             parse_gpg_keys(out),
             vec![key("AAAA1111BBBB2222", "Ada Example <ada@example.com>")]
+        );
+    }
+
+    #[test]
+    fn a_uid_that_contains_a_closing_bracket_is_kept_whole() {
+        let out = "\
+sec   rsa4096/AAAA1111BBBB2222 2023-01-01 [SC]
+      0123456789ABCDEF0123456789ABCDEFAAAA1111
+uid                 [ultimate] Ada [Work] <ada@example.com>
+";
+        assert_eq!(
+            parse_gpg_keys(out),
+            vec![key("AAAA1111BBBB2222", "Ada [Work] <ada@example.com>")]
+        );
+    }
+
+    #[test]
+    fn parses_sec_lines_that_mark_an_offline_or_smartcard_key() {
+        let out = "\
+sec#  rsa4096/AAAA1111BBBB2222 2023-01-01 [SC]
+      0123456789ABCDEF0123456789ABCDEFAAAA1111
+uid                 [ultimate] Ada Example <ada@example.com>
+ssb   rsa4096/CCCC3333DDDD4444 2023-01-01 [E]
+
+sec>  ed25519/EEEE5555FFFF6666 2024-02-02 [SC]
+      FEDCBA9876543210FEDCBA9876543210EEEE5555
+      Card serial no. = 0006 12345678
+uid                 [ultimate] Bob Example <bob@example.com>
+";
+        assert_eq!(
+            parse_gpg_keys(out),
+            vec![
+                key("AAAA1111BBBB2222", "Ada Example <ada@example.com>"),
+                key("EEEE5555FFFF6666", "Bob Example <bob@example.com>"),
+            ]
         );
     }
 

@@ -1,18 +1,11 @@
 //! Git queries shared by the interactive commands.
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 pub(crate) fn is_git_repo(path: &Path) -> bool {
-    Command::new("git")
-        .arg("-C")
-        .arg(path)
-        .args(["rev-parse", "--is-inside-work-tree"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
+    git_c(path, &["rev-parse", "--is-inside-work-tree"])
         .map(|o| {
             o.status.success()
                 && String::from_utf8_lossy(&o.stdout)
@@ -22,31 +15,51 @@ pub(crate) fn is_git_repo(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-pub(crate) fn is_detached(path: &Path) -> bool {
-    // `symbolic-ref -q HEAD` exits non-zero on a detached HEAD.
-    !git_cmd_status(path, &["symbolic-ref", "-q", "HEAD"])
-        .map(|s| s.success())
-        .unwrap_or(false)
+/// The top-level directory of the working tree that contains `path`, with symlinks resolved.
+///
+/// `git status --porcelain` prints paths relative to this directory, so git commands that take
+/// those paths must run here and not in a subdirectory.
+pub(crate) fn repo_toplevel(path: &Path) -> io::Result<PathBuf> {
+    let o = git_c(path, &["rev-parse", "--show-toplevel"])?;
+    if !o.status.success() {
+        return Err(io::Error::other(format!(
+            "git rev-parse --show-toplevel failed: {}",
+            String::from_utf8_lossy(&o.stderr).trim()
+        )));
+    }
+    let top = String::from_utf8(o.stdout)
+        .map_err(|_| io::Error::other("the path of the repository is not valid UTF-8"))?;
+    Ok(PathBuf::from(top.trim_end_matches(['\n', '\r'])))
+}
+
+/// The name of the branch that HEAD points to, or `None` on a detached HEAD.
+///
+/// The name comes from `git symbolic-ref`, which also works on a branch that has no commits
+/// yet.
+pub(crate) fn current_branch(path: &Path) -> io::Result<Option<String>> {
+    let o = git_c(path, &["symbolic-ref", "--short", "-q", "HEAD"])?;
+    match o.status.code() {
+        Some(0) => Ok(Some(String::from_utf8_lossy(&o.stdout).trim().to_string())),
+        // `symbolic-ref -q` exits 1 without a message when HEAD is detached.
+        Some(1) => Ok(None),
+        _ => Err(io::Error::other(format!(
+            "git symbolic-ref HEAD failed: {}",
+            String::from_utf8_lossy(&o.stderr).trim()
+        ))),
+    }
 }
 
 /// The current branch name, or `<detached-SHORTSHA>` on a detached HEAD.
-///
-/// The branch name comes from `git symbolic-ref`, which also works on a branch
-/// that has no commits yet.
 pub(crate) fn branch_display(path: &Path) -> io::Result<String> {
-    if is_detached(path) {
-        let o = git_c(path, &["rev-parse", "--short", "HEAD"])?;
-        if !o.status.success() {
-            return Err(io::Error::other("git rev-parse failed"));
-        }
-        let short = String::from_utf8_lossy(&o.stdout).trim().to_string();
-        return Ok(format!("<detached-{}>", short));
+    if let Some(branch) = current_branch(path)? {
+        return Ok(branch);
     }
-    let o = git_c(path, &["symbolic-ref", "--short", "-q", "HEAD"])?;
+    let o = git_c(path, &["rev-parse", "--short", "HEAD"])?;
     if !o.status.success() {
-        return Err(io::Error::other("git symbolic-ref failed"));
+        return Err(io::Error::other("git rev-parse failed"));
     }
-    Ok(String::from_utf8_lossy(&o.stdout).trim().to_string())
+    let short = String::from_utf8_lossy(&o.stdout).trim().to_string();
+    Ok(format!("<detached-{}>", short))
 }
 
 /// Run `git -C path ...`, capturing stdout/stderr (nothing printed to the terminal).
@@ -81,67 +94,139 @@ pub(crate) fn is_dirty(path: &Path) -> io::Result<bool> {
     Ok(!o.stdout.is_empty())
 }
 
+/// Helpers for tests that run real git in a scratch directory.
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::path::PathBuf;
+pub(crate) mod test_support {
+    use super::git_c;
+    use std::path::{Path, PathBuf};
 
-    /// Creates an empty directory for one test and returns its path.
-    fn scratch_dir(label: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "git-ex-git-{label}-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        std::fs::remove_dir_all(&dir).ok();
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    /// An empty directory for one test. The directory is removed when the value is dropped,
+    /// which also happens when the test panics.
+    pub(crate) struct ScratchDir {
+        path: PathBuf,
     }
 
-    fn git(dir: &Path, args: &[&str]) {
+    impl ScratchDir {
+        pub(crate) fn new(label: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "git-ex-test-{label}-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            std::fs::remove_dir_all(&path).ok();
+            std::fs::create_dir_all(&path).unwrap();
+            ScratchDir { path }
+        }
+
+        pub(crate) fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.path).ok();
+        }
+    }
+
+    /// Runs `git -C dir args`, panics if git fails, and returns what git wrote to stdout.
+    pub(crate) fn git(dir: &Path, args: &[&str]) -> String {
         let o = git_c(dir, args).unwrap();
         assert!(
             o.status.success(),
             "git {args:?} failed: {}",
             String::from_utf8_lossy(&o.stderr)
         );
+        String::from_utf8_lossy(&o.stdout).into_owned()
     }
+
+    /// Creates a scratch directory that holds a new repository on branch `main`.
+    ///
+    /// The local config gives commits an author, turns signing off, and sets the two `status`
+    /// options to git's defaults, so that settings in the user's own git config do not change
+    /// what the tests see. Configuration passed through the environment (`GIT_CONFIG_COUNT`)
+    /// still takes precedence over the local config.
+    ///
+    /// Panics before it runs git when the environment names a repository, because git would
+    /// then commit and write config in that repository and not in the scratch directory.
+    pub(crate) fn init_repo(label: &str) -> ScratchDir {
+        for var in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_COMMON_DIR",
+            "GIT_OBJECT_DIRECTORY",
+        ] {
+            assert!(
+                std::env::var_os(var).is_none(),
+                "{var} is set; unset it to run the tests that use a scratch repository"
+            );
+        }
+        let dir = ScratchDir::new(label);
+        git(dir.path(), &["init", "-q", "-b", "main"]);
+        for (key, value) in [
+            ("user.name", "test"),
+            ("user.email", "test@example.com"),
+            ("commit.gpgsign", "false"),
+            ("status.renames", "true"),
+            ("status.showUntrackedFiles", "all"),
+        ] {
+            git(dir.path(), &["config", key, value]);
+        }
+        dir
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::{ScratchDir, git, init_repo};
+    use super::*;
 
     #[test]
     fn branch_display_names_the_branch_of_a_repo_with_no_commits() {
-        let dir = scratch_dir("unborn");
-        git(&dir, &["init", "-q", "-b", "main"]);
-        let label = branch_display(&dir);
-        std::fs::remove_dir_all(&dir).ok();
-        assert_eq!(label.unwrap(), "main");
+        let repo = init_repo("unborn");
+        assert_eq!(
+            current_branch(repo.path()).unwrap().as_deref(),
+            Some("main")
+        );
+        assert_eq!(branch_display(repo.path()).unwrap(), "main");
     }
 
     #[test]
     fn branch_display_labels_a_detached_head_with_its_short_hash() {
-        let dir = scratch_dir("detached");
-        git(&dir, &["init", "-q", "-b", "main"]);
+        let repo = init_repo("detached");
         git(
-            &dir,
-            &[
-                "-c",
-                "user.name=test",
-                "-c",
-                "user.email=test@example.com",
-                "-c",
-                "commit.gpgsign=false",
-                "commit",
-                "-q",
-                "--allow-empty",
-                "-m",
-                "first",
-            ],
+            repo.path(),
+            &["commit", "-q", "--allow-empty", "-m", "first"],
         );
-        git(&dir, &["checkout", "-q", "--detach"]);
-        let short = git_c(&dir, &["rev-parse", "--short", "HEAD"]).unwrap();
-        let short = String::from_utf8_lossy(&short.stdout).trim().to_string();
-        let label = branch_display(&dir);
-        std::fs::remove_dir_all(&dir).ok();
+        git(repo.path(), &["checkout", "-q", "--detach"]);
+        let short = git(repo.path(), &["rev-parse", "--short", "HEAD"]);
+        let short = short.trim();
         assert!(!short.is_empty());
-        assert_eq!(label.unwrap(), format!("<detached-{short}>"));
+        assert_eq!(current_branch(repo.path()).unwrap(), None);
+        assert_eq!(
+            branch_display(repo.path()).unwrap(),
+            format!("<detached-{short}>")
+        );
+    }
+
+    #[test]
+    fn a_failed_branch_lookup_is_an_error_that_carries_the_message_from_git() {
+        let dir = ScratchDir::new("no-such-dir");
+        let missing = dir.path().join("missing");
+        let err = current_branch(&missing).unwrap_err().to_string();
+        let detail = err.strip_prefix("git symbolic-ref HEAD failed: ");
+        assert!(detail.is_some_and(|d| !d.is_empty()), "{err}");
+        assert!(branch_display(&missing).is_err());
+    }
+
+    #[test]
+    fn repo_toplevel_of_a_subdirectory_is_the_root_of_the_working_tree() {
+        let repo = init_repo("toplevel");
+        let sub = repo.path().join("a").join("b");
+        std::fs::create_dir_all(&sub).unwrap();
+        let root = std::fs::canonicalize(repo.path()).unwrap();
+        assert_eq!(repo_toplevel(&sub).unwrap(), root);
+        assert_eq!(repo_toplevel(repo.path()).unwrap(), root);
     }
 }

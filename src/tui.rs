@@ -63,7 +63,8 @@ mod tests {
                 out.width()
             );
         }
-        // Two columns hold no double-width character next to the ellipsis.
+        // A double-width character plus the ellipsis needs three columns, so at width 2 only
+        // the ellipsis fits.
         assert_eq!(truncate_to_width(s, 2), "…");
         assert_eq!(truncate_to_width(s, 5), "日本…");
         assert_eq!(truncate_to_width(s, 16), s);
