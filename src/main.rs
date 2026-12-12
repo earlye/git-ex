@@ -1,3 +1,4 @@
+mod log;
 mod worktree;
 
 use clap::{Parser, Subcommand};
@@ -13,6 +14,21 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum TopCommand {
+    /// Show history one pull request at a time
+    Log {
+        /// Revision to start from
+        #[arg(default_value = "HEAD")]
+        revision: String,
+        /// Limit the number of entries shown
+        #[arg(short = 'n', long = "count")]
+        count: Option<usize>,
+        /// Show hash, date, author and the commits of each pull request
+        #[arg(long)]
+        details: bool,
+        /// Look up pull requests for direct commits through the GitHub API
+        #[arg(long)]
+        remote: bool,
+    },
     /// Worktree-related commands
     Worktree {
         #[command(subcommand)]
@@ -144,6 +160,18 @@ fn format_branches(branches: Vec<String>) -> String {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
+        TopCommand::Log {
+            revision,
+            count,
+            details,
+            remote,
+        } => log::log(&log::Options {
+            revision,
+            count,
+            details,
+            remote,
+            dir: None,
+        }),
         TopCommand::Worktree { command } => match command {
             WorktreeCommand::Cd { pattern } => {
                 worktree::find_worktree_path(&pattern).map(|p| p.display().to_string())
