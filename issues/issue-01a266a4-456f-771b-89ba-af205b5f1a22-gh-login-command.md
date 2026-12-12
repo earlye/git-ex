@@ -18,9 +18,9 @@ obtain a GitHub token and store it.
 - `src/main.rs:15` — `TopCommand` enum; a new `Gh` subcommand with a
   `Login` child would be added here alongside `Worktree`.
 
-## Blocking
+## Related
 
-- `issue-01a1eb44-ae11-77ca-be2c-6498c6fe1432-pr-by-pr-log.md` — only
-  its opt-in GitHub lookup needs a token. Whether that lookup waits for
-  this command, or reads a token from the environment in the meantime,
-  has not been decided.
+- `issue-01a1eb44-ae11-77ca-be2c-6498c6fe1432-pr-by-pr-log.md` — its
+  opt-in GitHub lookup reads a token from `GH_TOKEN`, then
+  `GITHUB_TOKEN`, and does not wait for this command. When this command
+  lands, `git-ex log` should also use the token that it stores.

@@ -21,3 +21,7 @@ full commit history while still giving humans a readable summary.
 
 - Q: How does `git-ex log` decide what a PR is? — A: Local git first, following first parents: a merge commit is a PR (number and title parsed from the merge message), a non-merge commit whose subject ends in `(#N)` is a squash-merged PR, and any other non-merge commit is a direct push shown as its own entry. An opt-in flag fills in gaps (for example rebase-merged PRs) from the GitHub API, but only when the remote is a GitHub repo. GitHub is detected by finding `https://github.com/` or `git@github.com` in the remote definition; for any other remote the API is not there and is not consulted.
 - Q: How does `git-ex` talk to GitHub when the flag is given? — A: It calls the REST API directly from Rust with an HTTP client crate. It does not run the `gh` CLI, because the user does not want to need `gh` installed and logged in. A separate issue (`issue-01a266a4-456f-771b-89ba-af205b5f1a22-gh-login-command.md`) tracks a `git-ex gh login` command that obtains the token.
+
+### 2026-12-12
+
+- Q: Where does `git-ex log` get its GitHub token, given that `git-ex gh login` is a separate issue? — A: The GitHub lookup is built in this issue. It reads `GH_TOKEN`, then `GITHUB_TOKEN`, and sends the request without a token if neither is set (public repos still work, at the anonymous rate limit). The token stored by `git-ex gh login` becomes one more source when that command lands. This issue does not wait for it.
