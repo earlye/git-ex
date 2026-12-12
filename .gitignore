@@ -1,3 +1,4 @@
 /target
 review-*.md
 .babysit-pr-auto/
+.claude
