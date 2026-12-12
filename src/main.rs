@@ -1,4 +1,5 @@
 mod git;
+mod log;
 mod repo;
 mod repos;
 mod signing_key;
@@ -18,6 +19,21 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum TopCommand {
+    /// Show history one pull request at a time
+    Log {
+        /// Revision to start from
+        #[arg(default_value = "HEAD")]
+        revision: String,
+        /// Limit the number of entries shown
+        #[arg(short = 'n', long = "count")]
+        count: Option<usize>,
+        /// Show hash, date, author and the commits of each pull request
+        #[arg(long)]
+        details: bool,
+        /// Look up pull requests for direct commits through the GitHub API
+        #[arg(long)]
+        remote: bool,
+    },
     /// Worktree-related commands
     Worktree {
         #[command(subcommand)]
@@ -169,8 +185,21 @@ fn run_worktree(command: WorktreeCommand) -> Result<String, String> {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     // The interactive commands draw their own UI and print their own output,
-    // so only the worktree commands hand back text to print here.
+    // so only the log and worktree commands hand back text to print here.
     let result = match cli.command {
+        TopCommand::Log {
+            revision,
+            count,
+            details,
+            remote,
+        } => log::log(&log::Options {
+            revision,
+            count,
+            details,
+            remote,
+            dir: None,
+        })
+        .map(|text| println!("{text}")),
         TopCommand::Worktree { command } => run_worktree(command).map(|text| println!("{text}")),
         TopCommand::SigningKey(args) => signing_key::run(args).map_err(|e| e.to_string()),
         TopCommand::Repos => repos::run().map_err(|e| e.to_string()),
