@@ -102,7 +102,7 @@ fn classify(parent_count: usize, subject: &str, body: &str) -> Kind {
     }
 }
 
-fn parse_log_output(output: &str) -> Result<Vec<(Entry, usize)>, String> {
+fn parse_log_output(output: &str) -> Result<Vec<Entry>, String> {
     let mut entries = Vec::new();
     for record in output.split(RECORD_SEP) {
         let record = record.trim_start_matches('\n');
@@ -114,21 +114,18 @@ fn parse_log_output(output: &str) -> Result<Vec<(Entry, usize)>, String> {
             return Err(format!("unexpected git log record: {record:?}"));
         };
         let parent_count = parents.split_whitespace().count();
-        entries.push((
-            Entry {
-                hash: hash.to_string(),
-                date: date.to_string(),
-                author: author.to_string(),
-                kind: classify(parent_count, subject, body),
-                commits: Vec::new(),
-            },
-            parent_count,
-        ));
+        entries.push(Entry {
+            hash: hash.to_string(),
+            date: date.to_string(),
+            author: author.to_string(),
+            kind: classify(parent_count, subject, body),
+            commits: Vec::new(),
+        });
     }
     Ok(entries)
 }
 
-fn load_entries(opts: &Options) -> Result<Vec<(Entry, usize)>, String> {
+fn load_entries(opts: &Options) -> Result<Vec<Entry>, String> {
     let format = "--format=%H%x1f%P%x1f%as%x1f%an%x1f%s%x1f%b%x1e";
     let mut args = vec!["log", "--first-parent", format];
     let limit;
@@ -219,16 +216,73 @@ fn fetch_pr(
         request = request.header("Authorization", &format!("Bearer {token}"));
     }
     let mut response = request
+        .config()
+        .http_status_as_error(false)
+        .build()
         .call()
         .map_err(|e| format!("GitHub API request for {url} failed: {e}"))?;
+    let status = response.status().as_u16();
     let body = response
         .body_mut()
         .read_to_string()
         .map_err(|e| format!("failed to read GitHub API response for {url}: {e}"))?;
-    parse_pulls_response(&body)
+    handle_pulls_response(status, &body).map_err(|e| format!("{e} (request: {url})"))
 }
 
-fn resolve_remote(dir: &Option<PathBuf>, entries: &mut [(Entry, usize)]) -> Result<(), String> {
+/// Interprets a `commits/{sha}/pulls` response. GitHub answers 404 or 422 for
+/// a commit it does not know (for example one that was never pushed); that
+/// means "no pull request found". Every other non-success status is an error.
+fn handle_pulls_response(status: u16, body: &str) -> Result<Option<(u64, String)>, String> {
+    match status {
+        200..=299 => parse_pulls_response(body),
+        404 | 422 => Ok(None),
+        _ => Err(format!(
+            "GitHub API answered HTTP {status}: {}",
+            body.trim()
+        )),
+    }
+}
+
+/// Merges adjacent rebase-merged entries that resolve to the same PR into one
+/// entry. The input is newest first; the merged entry keeps the newest commit's
+/// hash, date and author, and lists all commits oldest first.
+fn collapse_same_pr(entries: Vec<Entry>) -> Vec<Entry> {
+    let mut out: Vec<Entry> = Vec::new();
+    for entry in entries {
+        if let Some(prev) = out.last_mut()
+            && let (
+                Kind::Pr {
+                    number: a,
+                    merge: false,
+                    ..
+                },
+                Kind::Pr {
+                    number: b,
+                    merge: false,
+                    ..
+                },
+            ) = (&prev.kind, &entry.kind)
+            && a == b
+        {
+            let mut commits = entry.commits;
+            commits.append(&mut prev.commits);
+            prev.commits = commits;
+            continue;
+        }
+        out.push(entry);
+    }
+    out
+}
+
+fn commits_label(count: usize) -> String {
+    if count == 1 {
+        "(1 commit)".to_string()
+    } else {
+        format!("({count} commits)")
+    }
+}
+
+fn resolve_remote(dir: &Option<PathBuf>, entries: &mut [Entry]) -> Result<(), String> {
     let url = run_git(dir, &["remote", "get-url", "origin"])
         .map_err(|e| format!("--remote needs an `origin` remote: {e}"))?;
     let url = url.trim();
@@ -242,10 +296,12 @@ fn resolve_remote(dir: &Option<PathBuf>, entries: &mut [(Entry, usize)]) -> Resu
         std::env::var("GH_TOKEN").ok(),
         std::env::var("GITHUB_TOKEN").ok(),
     );
-    for (entry, _) in entries.iter_mut() {
-        if matches!(entry.kind, Kind::Direct { .. })
+    for entry in entries.iter_mut() {
+        if let Kind::Direct { subject } = &entry.kind
             && let Some((number, title)) = fetch_pr(&owner, &repo, &entry.hash, token.as_deref())?
         {
+            let short: String = entry.hash.chars().take(7).collect();
+            entry.commits = vec![(short, subject.clone())];
             entry.kind = Kind::Pr {
                 number,
                 title,
@@ -267,10 +323,7 @@ fn format_entries(entries: &[Entry], details: bool) -> String {
         if details {
             let short: String = entry.hash.chars().take(7).collect();
             let summary = match &entry.kind {
-                Kind::Pr { merge: true, .. } if !entry.commits.is_empty() => {
-                    format!("({} commits)", entry.commits.len())
-                }
-                Kind::Pr { .. } => "(1 commit)".to_string(),
+                Kind::Pr { .. } => commits_label(entry.commits.len().max(1)),
                 Kind::Direct { .. } => "(direct push)".to_string(),
             };
             lines.push(format!(
@@ -291,8 +344,8 @@ pub fn log(opts: &Options) -> Result<String, String> {
     let mut entries = load_entries(opts)?;
     if opts.remote {
         resolve_remote(&opts.dir, &mut entries)?;
+        entries = collapse_same_pr(entries);
     }
-    let mut entries: Vec<Entry> = entries.into_iter().map(|(e, _)| e).collect();
     if opts.details {
         for entry in &mut entries {
             if matches!(entry.kind, Kind::Pr { merge: true, .. }) {
@@ -425,6 +478,113 @@ mod tests {
         assert!(parse_pulls_response("not json").is_err());
         assert!(parse_pulls_response(r#"{"message":"Not Found"}"#).is_err());
         assert!(parse_pulls_response(r#"[{"merged_at":"x","title":"t"}]"#).is_err());
+    }
+
+    #[test]
+    fn commit_count_is_pluralized() {
+        assert_eq!(commits_label(1), "(1 commit)");
+        assert_eq!(commits_label(2), "(2 commits)");
+    }
+
+    #[test]
+    fn details_say_one_commit_for_single_commit_merge() {
+        let entries = vec![Entry {
+            hash: "abcdef1234".into(),
+            date: "2026-01-01".into(),
+            author: "A".into(),
+            kind: Kind::Pr {
+                number: 3,
+                title: "T".into(),
+                merge: true,
+            },
+            commits: vec![("1111111".into(), "only".into())],
+        }];
+        let out = format_entries(&entries, true);
+        assert!(out.contains("(1 commit)"), "{out}");
+        assert!(!out.contains("1 commits"), "{out}");
+    }
+
+    #[test]
+    fn unknown_sha_statuses_mean_no_pr() {
+        assert_eq!(
+            handle_pulls_response(404, r#"{"message":"Not Found"}"#),
+            Ok(None)
+        );
+        assert_eq!(
+            handle_pulls_response(422, r#"{"message":"No commit"}"#),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn success_status_parses_body() {
+        let json = r#"[{"number":9,"title":"t","merged_at":"2026-01-01T00:00:00Z"}]"#;
+        assert_eq!(
+            handle_pulls_response(200, json),
+            Ok(Some((9, "t".to_string())))
+        );
+        assert!(handle_pulls_response(200, "not json").is_err());
+    }
+
+    #[test]
+    fn other_statuses_are_errors() {
+        for status in [401, 403, 429, 500] {
+            let err = handle_pulls_response(status, "boom").unwrap_err();
+            assert!(err.contains(&status.to_string()), "{err}");
+            assert!(err.contains("boom"), "{err}");
+        }
+    }
+
+    fn remote_entry(hash: &str, number: u64, subject: &str) -> Entry {
+        Entry {
+            hash: hash.into(),
+            date: "2026-01-01".into(),
+            author: "A".into(),
+            kind: Kind::Pr {
+                number,
+                title: format!("PR {number}"),
+                merge: false,
+            },
+            commits: vec![(hash.chars().take(7).collect(), subject.into())],
+        }
+    }
+
+    #[test]
+    fn adjacent_commits_of_same_pr_collapse() {
+        // newest first
+        let entries = vec![
+            remote_entry("ccccccc111", 5, "third"),
+            remote_entry("bbbbbbb111", 5, "second"),
+            remote_entry("aaaaaaa111", 5, "first"),
+            remote_entry("ddddddd111", 4, "other"),
+            remote_entry("eeeeeee111", 5, "later pr 5"),
+        ];
+        let out = collapse_same_pr(entries);
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0].hash, "ccccccc111");
+        let subjects: Vec<&str> = out[0].commits.iter().map(|c| c.1.as_str()).collect();
+        assert_eq!(subjects, ["first", "second", "third"]);
+        assert_eq!(out[1].commits.len(), 1);
+        assert_eq!(out[2].commits.len(), 1);
+        let text = format_entries(&out, true);
+        assert!(text.contains("(3 commits)"), "{text}");
+        assert!(text.contains("    aaaaaaa first"), "{text}");
+        assert_eq!(text.matches("#5  PR 5").count(), 2);
+    }
+
+    #[test]
+    fn collapse_leaves_direct_and_merge_entries_alone() {
+        let direct = |h: &str| Entry {
+            hash: h.into(),
+            date: "d".into(),
+            author: "a".into(),
+            kind: Kind::Direct {
+                subject: "s".into(),
+            },
+            commits: Vec::new(),
+        };
+        let out = collapse_same_pr(vec![direct("a1"), direct("b2")]);
+        assert_eq!(out.len(), 2);
     }
 
     #[test]
