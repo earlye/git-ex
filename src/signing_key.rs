@@ -15,11 +15,11 @@ use ratatui::{
 
 #[derive(clap::Args)]
 pub struct Args {
-    /// Set signing key in global git config instead of local
+    /// Write to global git config instead of local (signing key, commit signing, and user.email)
     #[arg(long, conflicts_with = "local")]
     global: bool,
 
-    /// Set signing key in local git config (default)
+    /// Write to local git config (default)
     #[arg(long)]
     local: bool,
 }
@@ -90,13 +90,21 @@ fn get_current_signing_key(global: bool) -> Option<String> {
     }
 }
 
-fn set_signing_key(key_id: &str, global: bool) -> io::Result<()> {
+/// Returns the email address in the `<...>` of a gpg uid such as `Ada <ada@example.com>`.
+fn email_from_uid(uid: &str) -> Option<&str> {
+    let (_, rest) = uid.rsplit_once('<')?;
+    let (email, _) = rest.split_once('>')?;
+    let email = email.trim();
+    (!email.is_empty()).then_some(email)
+}
+
+fn set_git_config(name: &str, value: &str, global: bool) -> io::Result<()> {
     let mut cmd = Command::new("git");
     cmd.args(["config"]);
     if global {
         cmd.arg("--global");
     }
-    cmd.args(["user.signingkey", key_id]);
+    cmd.args([name, value]);
 
     let output = cmd
         .stdin(Stdio::null())
@@ -104,9 +112,28 @@ fn set_signing_key(key_id: &str, global: bool) -> io::Result<()> {
         .map_err(|e| io::Error::new(e.kind(), format!("failed to run git: {e}")))?;
     if !output.status.success() {
         return Err(io::Error::other(format!(
-            "git config user.signingkey failed: {}",
+            "git config {name} failed: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         )));
+    }
+    Ok(())
+}
+
+/// Points git at `key`: sets the signing key, turns on commit signing, and sets `user.email` to
+/// the key's email so that signatures match the commit author.
+/// Each setting is reported as soon as it is written, so a later failure still shows what changed.
+fn apply_key(key: &GpgKey, global: bool) -> io::Result<()> {
+    let scope = if global { "global" } else { "local" };
+    set_git_config("user.signingkey", &key.key_id, global)?;
+    println!("Set {scope} user.signingkey to {}", key.key_id);
+    set_git_config("commit.gpgsign", "true", global)?;
+    println!("Set {scope} commit.gpgsign to true");
+    match email_from_uid(&key.uid) {
+        Some(email) => {
+            set_git_config("user.email", email, global)?;
+            println!("Set {scope} user.email to {email}");
+        }
+        None => println!("Key has no email in its uid; user.email left unchanged"),
     }
     Ok(())
 }
@@ -142,12 +169,7 @@ pub fn run(args: Args) -> io::Result<()> {
     match result {
         Ok(Some(selected_index)) => {
             let selected_key = &keys[selected_index];
-            set_signing_key(&selected_key.key_id, args.global)?;
-            println!(
-                "Set {} user.signingkey to {}",
-                if args.global { "global" } else { "local" },
-                selected_key.key_id
-            );
+            apply_key(selected_key, args.global)?;
         }
         Ok(None) => {
             println!("Cancelled.");
@@ -307,6 +329,17 @@ uid                 [ultimate] Bob Example <bob@example.com>
                 key("EEEE5555FFFF6666", "Bob Example <bob@example.com>"),
             ]
         );
+    }
+
+    #[test]
+    fn extracts_the_email_from_a_uid() {
+        assert_eq!(
+            email_from_uid("Early Ehlinger <earlye@gmail.com>"),
+            Some("earlye@gmail.com")
+        );
+        assert_eq!(email_from_uid("Ada (work) <a@b.c> "), Some("a@b.c"));
+        assert_eq!(email_from_uid("No Email"), None);
+        assert_eq!(email_from_uid("Empty <>"), None);
     }
 
     #[test]
