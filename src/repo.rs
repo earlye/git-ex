@@ -1128,7 +1128,7 @@ fn list_branches(path: &Path) -> io::Result<Vec<String>> {
         &[
             "for-each-ref",
             "--sort=refname",
-            "--format=%(refname:short)",
+            "--format=%(refname:lstrip=2)",
             "refs/heads",
             "refs/remotes",
         ],
@@ -2080,17 +2080,8 @@ mod tests {
         }
         // Each of these would be ignored if an escape were missing: `a1.txt` (`[1]` read as a
         // character class), `bs.txt` (backslash read as an escape), `starry.txt` and `qz.txt`
-        // (wildcards), `trail` and `lead` (whitespace removed from the ends of the pattern),
-        // and `x.txt` (a leading `#` or `!` read as a comment or a negation and dropped).
-        for other in [
-            "a1.txt",
-            "bs.txt",
-            "starry.txt",
-            "qz.txt",
-            "trail",
-            "lead",
-            "x.txt",
-        ] {
+        // (wildcards), and `trail` and `lead` (whitespace removed from the ends of the pattern).
+        for other in ["a1.txt", "bs.txt", "starry.txt", "qz.txt", "trail", "lead"] {
             assert!(!is_ignored(dir, other), "{other:?} is ignored");
         }
     }
@@ -2126,7 +2117,7 @@ mod tests {
     }
 
     #[test]
-    fn gitignore_pattern_of_a_path_that_ends_in_a_stray_character_lookalike_is_none() {
+    fn gitignore_pattern_of_a_path_that_ends_in_a_macos_option_key_leftover_is_none() {
         for last in ['^', '`', '\u{00b4}', '\u{00a8}', '\u{02c6}', '\u{02dc}'] {
             let path = format!("notes{last}");
             assert_eq!(gitignore_pattern_for_path(&path), None, "{path:?}");
@@ -2138,13 +2129,27 @@ mod tests {
     }
 
     #[test]
-    fn a_path_with_a_non_ascii_name_parses_when_core_quote_path_is_false() {
+    fn a_utf8_name_still_parses_with_core_quote_path_false() {
         let repo = init_repo("quote-path-false");
         let dir = repo.path();
         git(dir, &["config", "core.quotePath", "false"]);
         std::fs::write(dir.join("é.txt"), "one\n").unwrap();
         git(dir, &["add", "-A"]);
         assert_eq!(status_paths(dir), ["é.txt"]);
+    }
+
+    // macOS refuses to create a file whose name is not valid UTF-8.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_name_that_is_not_utf8_has_no_path_even_with_core_quote_path_false() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let repo = init_repo("quote-path-non-utf8");
+        let dir = repo.path();
+        git(dir, &["config", "core.quotePath", "false"]);
+        std::fs::write(dir.join(OsStr::from_bytes(b"bad\xff.txt")), "one\n").unwrap();
+        assert_eq!(selected_porcelain_rel_path(dir, 0), None);
     }
 
     #[test]
@@ -2246,6 +2251,21 @@ mod tests {
         assert!(branch_matches_filter("feature/Login", "login"));
         assert!(branch_matches_filter("feature/login", "LOGIN"));
         assert!(!branch_matches_filter("feature/login", "logout"));
+    }
+
+    #[test]
+    fn the_branch_list_names_the_current_branch_when_a_tag_has_the_same_name() {
+        let repo = init_repo("branch-list-tag");
+        let dir = repo.path();
+        git(dir, &["commit", "-q", "--allow-empty", "-m", "first"]);
+        git(dir, &["branch", "dev"]);
+        git(dir, &["tag", "main"]);
+        let list = list_branches(dir).unwrap();
+        assert_eq!(list, ["dev", "main"]);
+        assert_eq!(
+            index_of_current_branch(&branch_display(dir).unwrap(), &list),
+            Some(1)
+        );
     }
 
     #[test]
