@@ -90,13 +90,21 @@ fn get_current_signing_key(global: bool) -> Option<String> {
     }
 }
 
-fn set_signing_key(key_id: &str, global: bool) -> io::Result<()> {
+/// Returns the email address in the `<...>` of a gpg uid such as `Ada <ada@example.com>`.
+fn email_from_uid(uid: &str) -> Option<&str> {
+    let (_, rest) = uid.rsplit_once('<')?;
+    let (email, _) = rest.split_once('>')?;
+    let email = email.trim();
+    (!email.is_empty()).then_some(email)
+}
+
+fn set_git_config(name: &str, value: &str, global: bool) -> io::Result<()> {
     let mut cmd = Command::new("git");
     cmd.args(["config"]);
     if global {
         cmd.arg("--global");
     }
-    cmd.args(["user.signingkey", key_id]);
+    cmd.args([name, value]);
 
     let output = cmd
         .stdin(Stdio::null())
@@ -104,9 +112,20 @@ fn set_signing_key(key_id: &str, global: bool) -> io::Result<()> {
         .map_err(|e| io::Error::new(e.kind(), format!("failed to run git: {e}")))?;
     if !output.status.success() {
         return Err(io::Error::other(format!(
-            "git config user.signingkey failed: {}",
+            "git config {name} failed: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         )));
+    }
+    Ok(())
+}
+
+/// Points git at `key`: sets the signing key, turns on commit signing, and sets `user.email` to
+/// the key's email so that signatures match the commit author.
+fn apply_key(key: &GpgKey, global: bool) -> io::Result<()> {
+    set_git_config("user.signingkey", &key.key_id, global)?;
+    set_git_config("commit.gpgsign", "true", global)?;
+    if let Some(email) = email_from_uid(&key.uid) {
+        set_git_config("user.email", email, global)?;
     }
     Ok(())
 }
@@ -142,12 +161,14 @@ pub fn run(args: Args) -> io::Result<()> {
     match result {
         Ok(Some(selected_index)) => {
             let selected_key = &keys[selected_index];
-            set_signing_key(&selected_key.key_id, args.global)?;
-            println!(
-                "Set {} user.signingkey to {}",
-                if args.global { "global" } else { "local" },
-                selected_key.key_id
-            );
+            apply_key(selected_key, args.global)?;
+            let scope = if args.global { "global" } else { "local" };
+            println!("Set {scope} user.signingkey to {}", selected_key.key_id);
+            println!("Set {scope} commit.gpgsign to true");
+            match email_from_uid(&selected_key.uid) {
+                Some(email) => println!("Set {scope} user.email to {email}"),
+                None => println!("Key has no email in its uid; user.email left unchanged"),
+            }
         }
         Ok(None) => {
             println!("Cancelled.");
@@ -307,6 +328,17 @@ uid                 [ultimate] Bob Example <bob@example.com>
                 key("EEEE5555FFFF6666", "Bob Example <bob@example.com>"),
             ]
         );
+    }
+
+    #[test]
+    fn extracts_the_email_from_a_uid() {
+        assert_eq!(
+            email_from_uid("Early Ehlinger <earlye@gmail.com>"),
+            Some("earlye@gmail.com")
+        );
+        assert_eq!(email_from_uid("Ada (work) <a@b.c> "), Some("a@b.c"));
+        assert_eq!(email_from_uid("No Email"), None);
+        assert_eq!(email_from_uid("Empty <>"), None);
     }
 
     #[test]
