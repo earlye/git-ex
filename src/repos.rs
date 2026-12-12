@@ -114,11 +114,14 @@ pub fn run() -> io::Result<()> {
 
     let result = run_app(&mut terminal, &mut app);
 
-    terminal.clear()?;
-    execute!(stdout(), LeaveAlternateScreen)?;
-    disable_raw_mode()?;
+    let cleared = terminal.clear();
+    let left = execute!(stdout(), LeaveAlternateScreen);
+    let cooked = disable_raw_mode();
 
-    result
+    result?;
+    cleared?;
+    left?;
+    cooked
 }
 
 /// Minimum display width for middle elision (`a…b`); below this, use prefix-only [`truncate_to_width`].

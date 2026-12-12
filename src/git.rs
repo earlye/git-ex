@@ -34,12 +34,17 @@ pub(crate) fn repo_toplevel(path: &Path) -> io::Result<PathBuf> {
 
 /// The name of the branch that HEAD points to, or `None` on a detached HEAD.
 ///
-/// The name comes from `git symbolic-ref`, which also works on a branch that has no commits
-/// yet.
+/// The name comes from `git symbolic-ref` without `--short`, which also works on a branch that
+/// has no commits yet and, unlike `--short`, does not print `heads/main` when a tag is also
+/// named `main`.
 pub(crate) fn current_branch(path: &Path) -> io::Result<Option<String>> {
-    let o = git_c(path, &["symbolic-ref", "--short", "-q", "HEAD"])?;
+    let o = git_c(path, &["symbolic-ref", "-q", "HEAD"])?;
     match o.status.code() {
-        Some(0) => Ok(Some(String::from_utf8_lossy(&o.stdout).trim().to_string())),
+        Some(0) => {
+            let full = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            let name = full.strip_prefix("refs/heads/").unwrap_or(&full);
+            Ok(Some(name.to_string()))
+        }
         // `symbolic-ref -q` exits 1 without a message when HEAD is detached.
         Some(1) => Ok(None),
         _ => Err(io::Error::other(format!(
@@ -142,13 +147,14 @@ pub(crate) mod test_support {
 
     /// Creates a scratch directory that holds a new repository on branch `main`.
     ///
-    /// The local config gives commits an author, turns signing off, and sets the two `status`
-    /// options to git's defaults, so that settings in the user's own git config do not change
-    /// what the tests see. Configuration passed through the environment (`GIT_CONFIG_COUNT`)
-    /// still takes precedence over the local config.
+    /// The local config gives commits an author, turns signing off, disables hooks, and fixes
+    /// `status.renames` (`true`, git's default) and `status.showUntrackedFiles` (`all`), so that
+    /// settings in the user's own git config do not change what the tests see. Configuration
+    /// passed through the environment (`GIT_CONFIG_COUNT`) still takes precedence over the
+    /// local config.
     ///
-    /// Panics before it runs git when the environment names a repository, because git would
-    /// then commit and write config in that repository and not in the scratch directory.
+    /// Panics before it runs git when the environment names a repository or a config file,
+    /// because git would then commit and write config there and not in the scratch directory.
     pub(crate) fn init_repo(label: &str) -> ScratchDir {
         for var in [
             "GIT_DIR",
@@ -156,6 +162,7 @@ pub(crate) mod test_support {
             "GIT_INDEX_FILE",
             "GIT_COMMON_DIR",
             "GIT_OBJECT_DIRECTORY",
+            "GIT_CONFIG",
         ] {
             assert!(
                 std::env::var_os(var).is_none(),
@@ -168,6 +175,7 @@ pub(crate) mod test_support {
             ("user.name", "test"),
             ("user.email", "test@example.com"),
             ("commit.gpgsign", "false"),
+            ("core.hooksPath", "/dev/null"),
             ("status.renames", "true"),
             ("status.showUntrackedFiles", "all"),
         ] {
@@ -190,6 +198,20 @@ mod tests {
             Some("main")
         );
         assert_eq!(branch_display(repo.path()).unwrap(), "main");
+    }
+
+    #[test]
+    fn current_branch_ignores_a_tag_with_the_same_name() {
+        let repo = init_repo("tag-named-main");
+        git(
+            repo.path(),
+            &["commit", "-q", "--allow-empty", "-m", "first"],
+        );
+        git(repo.path(), &["tag", "main"]);
+        assert_eq!(
+            current_branch(repo.path()).unwrap().as_deref(),
+            Some("main")
+        );
     }
 
     #[test]

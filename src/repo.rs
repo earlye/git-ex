@@ -161,11 +161,14 @@ pub fn run(args: Args) -> io::Result<()> {
 
     let result = run_app(&mut terminal, &mut app);
 
-    terminal.clear()?;
-    execute!(stdout(), LeaveAlternateScreen)?;
-    disable_raw_mode()?;
+    let cleared = terminal.clear();
+    let left = execute!(stdout(), LeaveAlternateScreen);
+    let cooked = disable_raw_mode();
 
-    result
+    result?;
+    cleared?;
+    left?;
+    cooked
 }
 
 fn truncate_lines(s: &str, max_width: u16) -> String {
@@ -883,7 +886,12 @@ fn refresh_git_row(row: &Row) -> io::Result<Row> {
 
 /// Raw `git status --porcelain` output (may be empty when clean).
 fn git_status_porcelain(path: &Path) -> io::Result<String> {
-    let o = git_c(path, &["status", "--porcelain"])?;
+    // `core.quotePath=true` makes git quote every byte of 0x80 and above, so that a name that
+    // is not valid UTF-8 reaches `unquote_git_path`, which rejects it.
+    let o = git_c(
+        path,
+        &["-c", "core.quotePath=true", "status", "--porcelain"],
+    )?;
     if !o.status.success() {
         return Err(io::Error::other("git status failed"));
     }
@@ -1010,15 +1018,22 @@ fn gitignore_macos_option_ghost_char(c: char) -> bool {
     )
 }
 
-/// Writes `path` as a gitignore pattern in which every character of the path stands for
-/// itself.
+/// Returns a gitignore pattern that matches `path` literally: no character of the path acts as
+/// a wildcard, a comment marker, or a negation.
 ///
 /// A backslash goes before each `\`, `*`, `?`, and `[`, before a leading `#` or `!`, and before
-/// leading and trailing whitespace, which [`trim_gitignore_pattern`] and git would otherwise
-/// remove. Returns `None` for a path that contains a newline, because a pattern cannot span
-/// lines.
+/// leading and trailing whitespace. `trim_gitignore_pattern` would otherwise remove both, and
+/// git itself removes unescaped trailing spaces. Returns `None` for a path that contains a
+/// newline, because a pattern cannot span lines, and for a path that ends in a character for
+/// which [`gitignore_macos_option_ghost_char`] is true, because [`trim_gitignore_trailing_ghosts`]
+/// would remove that character from the pattern.
 fn gitignore_pattern_for_path(path: &str) -> Option<String> {
-    if path.contains('\n') {
+    if path.contains('\n')
+        || path
+            .chars()
+            .next_back()
+            .is_some_and(gitignore_macos_option_ghost_char)
+    {
         return None;
     }
     let leading = path.len() - path.trim_start().len();
@@ -1662,8 +1677,8 @@ fn draw_confirm_file_reset(
         })
         .unwrap_or("?");
     let text = format!(
-        "Set this file on disk to its HEAD content (git restore --source=HEAD)?\n\
-         A file that is not in HEAD is deleted from disk. Staged changes stay in the index only.\n\n\
+        "Set this file on disk to its HEAD content (git restore --source=HEAD).\n\
+         A file that is staged as new is deleted from disk; its staged copy stays staged. An untracked file is not changed.\n\n\
          Repo: {}\nFile: {}\n\nEnter = confirm   Esc = cancel",
         name, rel_path
     );
@@ -2000,11 +2015,12 @@ mod tests {
             assert_eq!(renamed.len(), 1, "{renamed:?}");
             assert!(renamed[0].starts_with("R  "), "{renamed:?}");
         }
-        let line = (0..renamed.len())
-            .find(|&i| selected_porcelain_rel_path(dir, i).as_deref() == Some("c -> d.txt"))
-            .unwrap_or_else(|| panic!("no line for the new path in {renamed:?}"));
-        let rel = selected_porcelain_rel_path(dir, line).unwrap();
-        git_unstage_path(dir, &rel).unwrap();
+        assert!(
+            (0..renamed.len())
+                .any(|i| selected_porcelain_rel_path(dir, i).as_deref() == Some("c -> d.txt")),
+            "no line for the new path in {renamed:?}"
+        );
+        git_unstage_path(dir, "c -> d.txt").unwrap();
         assert_eq!(index_paths(dir), sorted(&["x -> y.txt", "é.txt"]));
         assert!(dir.join("c -> d.txt").exists());
     }
@@ -2062,7 +2078,10 @@ mod tests {
         for name in names {
             assert!(is_ignored(dir, name), "{name:?} is not ignored");
         }
-        // Each of these matches one of the names when the name is read as a pattern.
+        // Each of these would be ignored if an escape were missing: `a1.txt` (`[1]` read as a
+        // character class), `bs.txt` (backslash read as an escape), `starry.txt` and `qz.txt`
+        // (wildcards), `trail` and `lead` (whitespace removed from the ends of the pattern),
+        // and `x.txt` (a leading `#` or `!` read as a comment or a negation and dropped).
         for other in [
             "a1.txt",
             "bs.txt",
@@ -2104,6 +2123,28 @@ mod tests {
     #[test]
     fn gitignore_pattern_of_a_path_with_a_newline_is_none() {
         assert_eq!(gitignore_pattern_for_path("a\nb.txt"), None);
+    }
+
+    #[test]
+    fn gitignore_pattern_of_a_path_that_ends_in_a_stray_character_lookalike_is_none() {
+        for last in ['^', '`', '\u{00b4}', '\u{00a8}', '\u{02c6}', '\u{02dc}'] {
+            let path = format!("notes{last}");
+            assert_eq!(gitignore_pattern_for_path(&path), None, "{path:?}");
+        }
+        assert_eq!(
+            gitignore_pattern_for_path("a^b.txt").as_deref(),
+            Some("a^b.txt")
+        );
+    }
+
+    #[test]
+    fn a_path_with_a_non_ascii_name_parses_when_core_quote_path_is_false() {
+        let repo = init_repo("quote-path-false");
+        let dir = repo.path();
+        git(dir, &["config", "core.quotePath", "false"]);
+        std::fs::write(dir.join("é.txt"), "one\n").unwrap();
+        git(dir, &["add", "-A"]);
+        assert_eq!(status_paths(dir), ["é.txt"]);
     }
 
     #[test]
