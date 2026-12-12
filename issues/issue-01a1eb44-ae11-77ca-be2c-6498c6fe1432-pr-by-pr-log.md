@@ -25,3 +25,4 @@ full commit history while still giving humans a readable summary.
 ### 2026-12-12
 
 - Q: Where does `git-ex log` get its GitHub token, given that `git-ex gh login` is a separate issue? — A: The GitHub lookup is built in this issue. It reads `GH_TOKEN`, then `GITHUB_TOKEN`, and sends the request without a token if neither is set (public repos still work, at the anonymous rate limit). The token stored by `git-ex gh login` becomes one more source when that command lands. This issue does not wait for it.
+- Q: What does one entry look like? — A: The default is one line per entry (PR number and title; direct pushes show the commit subject). `--details` switches to the detailed view: a line with the main-line commit hash, date and author, then the PR's own commits indented beneath it when there is more than one. Newest first, as in `git log`. The flag is `--details` and not `--oneline` because the one-line view is the default.
